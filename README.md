@@ -42,12 +42,12 @@ Measured on 27 Dec 2026 with this v0.1.0 build (compiled with Luce v0.2.0), on a
 
 | Model | Load | Prefill (32 tokens) | Warm `--cache-dir` | Decode |
 |---|---:|---:|---:|---:|
-| SmolLM2-135M-Instruct Q8_0 | 45.90 ms | 32.79 tok/s | 4.36 ms | 22.66 tok/s |
-| Qwen2.5-0.5B-Instruct Q4_K_M | 170.27 ms | 5.50 tok/s | 3.65 ms | 4.23 tok/s |
+| SmolLM2-135M-Instruct Q8_0 | 47.17 ms | 32.25 tok/s | 4.21 ms | 20.08 tok/s |
+| Qwen2.5-0.5B-Instruct Q4_K_M | 173.70 ms | 5.74 tok/s | 3.68 ms | 4.46 tok/s |
 
-Peak RSS during `bench`: 157.9 MB (SmolLM2-135M), 413.2 MB (Qwen2.5-0.5B).
+Peak RSS during `bench`: 157.9 MB (SmolLM2-135M), 413.4 MB (Qwen2.5-0.5B).
 
-`inluce run` with `--cache-dir`, same prompt: cache hit in 5.87 ms (SmolLM2-135M) and 3.62 ms (Qwen2.5-0.5B). Output text identical to the run without cache.
+`inluce run` with `--cache-dir`, same prompt: cache hit in 5.40 ms (SmolLM2-135M) and 3.34 ms (Qwen2.5-0.5B). Output text identical to the run without cache.
 
 ## Install
 
