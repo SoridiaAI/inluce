@@ -8,17 +8,7 @@ namespace inluce.backend;
 //   - Fused Q+K+V (matvec_fused3) and Gate+Up (matvec_fused2) dispatches: 4 barriers/layer instead of 7
 //   - Batched prefill (matvec_batch): reads each weight row ONCE per B prompt tokens
 
-@derive(Copy)
-pub enum BackendKind {
-    CpuNative,
-    Cuda,
-    Vulkan,
-    Metal
-}
-
 pub struct BackendState {
-    kind: BackendKind,
-    threads: u64,
     device_desc: str,
     f16_lut: Vec<f32>
 }
@@ -59,60 +49,36 @@ priv fn build_f16_lut() -> Vec<f32> {
     lut
 }
 
-pub fn init_backend(device_req: str, threads: u64) -> BackendState needs { inluce.gpu_cuda.DynLib } fails { DeviceError } {
-    if device_req == "cpu" {
-        return BackendState {
-            kind: BackendKind.CpuNative,
-            threads: threads,
-            device_desc: "cpu-native (x86-64 SIMD sdot/usdot + fused multi-core)",
-            f16_lut: build_f16_lut()
-        }
+priv fn driver_note(present: bool, lib: str) -> str {
+    if present {
+        "${lib} found on this machine"
+    } else {
+        "${lib} not found on this machine"
     }
+}
 
+// v0.1.0 runs inference on the CPU only. cuda and vulkan stop with a clear error.
+pub fn init_backend(device_req: str) -> BackendState needs { inluce.gpu_cuda.DynLib } fails { DeviceError } {
     if device_req == "cuda" {
-        let cp = inluce.gpu_cuda.probe()
-        let msg: str = cp.status_msg.clone()
-        let ready: bool = cp.ready
-        inluce.gpu_cuda.close_probe(cp)
-        if !ready {
-            fail DeviceError { msg: "CUDA requested (--device cuda), but unavailable: ${msg}. Use --device cpu or --device auto." }
-        }
-        fail DeviceError { msg: "CUDA driver detected (${msg}), but no active CUDA GPU device was initialized. Use --device cpu or --device auto." }
+        let note: str = driver_note(inluce.gpu_cuda.cuda_driver_present(), "libcuda.so.1")
+        fail DeviceError { msg: "--device cuda: GPU inference is not implemented in Inluce v0.1.0 (${note}). Use --device cpu." }
     }
 
     if device_req == "vulkan" {
-        let vp = inluce.gpu_vulkan.probe()
-        let msg: str = vp.status_msg.clone()
-        let ready: bool = vp.ready
-        inluce.gpu_vulkan.close_probe(vp)
-        if !ready {
-            fail DeviceError { msg: "Vulkan requested (--device vulkan), but unavailable: ${msg}. Use --device cpu or --device auto." }
-        }
-        fail DeviceError { msg: "Vulkan compute device not active (${msg}). Use --device cpu or --device auto." }
+        let note: str = driver_note(inluce.gpu_vulkan.vulkan_loader_present(), "libvulkan.so.1")
+        fail DeviceError { msg: "--device vulkan: GPU inference is not implemented in Inluce v0.1.0 (${note}). Use --device cpu." }
     }
 
     if device_req == "metal" {
-        fail DeviceError { msg: "Metal backend is only available on macOS Apple Silicon. Use --device cpu or --device auto on Linux." }
+        fail DeviceError { msg: "--device metal: GPU inference is not implemented in Inluce v0.1.0. Use --device cpu." }
     }
 
-    let cp = inluce.gpu_cuda.probe()
-    let has_cuda: bool = cp.ready
-    inluce.gpu_cuda.close_probe(cp)
-
-    let vp = inluce.gpu_vulkan.probe()
-    let has_vk: bool = vp.ready
-    inluce.gpu_vulkan.close_probe(vp)
-
-    let desc: str = if !has_cuda && !has_vk {
-        "cpu-native (auto: no GPU driver active; x86-64 SIMD sdot/usdot + multi-core)"
-    } else {
-        "cpu-native (auto fallback; x86-64 SIMD sdot/usdot + multi-core)"
+    if device_req != "cpu" && device_req != "auto" {
+        fail DeviceError { msg: "unknown --device ${device_req}. Use --device cpu or --device auto." }
     }
 
     BackendState {
-        kind: BackendKind.CpuNative,
-        threads: threads,
-        device_desc: move desc,
+        device_desc: "cpu-native (x86-64 SIMD sdot/usdot + multi-core)",
         f16_lut: build_f16_lut()
     }
 }

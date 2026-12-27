@@ -57,7 +57,7 @@ priv fn read_peak_rss_mb() -> str needs { std.sys.Fs } {
 priv fn print_usage() needs { std.sys.Stdio } {
     write_str("Inluce - Intelligence, on your machine. Built with Luce. Made by Soridia.\n\n")
     write_str("Usage:\n")
-    write_str("  inluce info <model.gguf> [--device auto|cpu|cuda|vulkan]\n")
+    write_str("  inluce info <model.gguf> [--device auto|cpu]\n")
     write_str("  inluce run <model.gguf> --prompt \"...\" [options]\n")
     write_str("  inluce chat <model.gguf> [options]\n")
     write_str("  inluce agents <model.gguf> --prefix \"...\" --suffixes \"q1|q2|q3|q4\" [options]\n")
@@ -73,9 +73,11 @@ priv fn print_usage() needs { std.sys.Stdio } {
     write_str("  --repeat-penalty FLOAT   Repetition penalty > 1.0 (default: 1.0)\n")
     write_str("  --seed N                 RNG seed for sampling (default: 42)\n")
     write_str("  --ctx, --max-ctx N       KV cache context size (default: 1024)\n")
-    write_str("  --threads N              Worker thread hint (or set LUCE_THREADS)\n")
-    write_str("  --device MODE            Compute device: auto | cpu | cuda | vulkan (default: auto)\n")
+    write_str("  --device MODE            Compute device: auto | cpu (default: auto). cuda and vulkan: not implemented in v0.1.0\n")
     write_str("  --cache-dir DIR          Directory for persistent disk prefix KV cache\n")
+    write_str("\nThreads:\n")
+    write_str("  CPU thread count: set LUCE_THREADS=N (1 to 4096) before starting inluce.\n")
+    write_str("  Default: all available CPUs. Example: LUCE_THREADS=4 inluce run model.gguf --prompt \"...\"\n")
 }
 
 priv struct CliOpts {
@@ -87,7 +89,6 @@ priv struct CliOpts {
     device: str,
     max_tokens: u64,
     ctx_len: u64,
-    threads: u64,
     use_chat: bool,
     sampler: inluce.model.SamplerConfig
 }
@@ -101,7 +102,6 @@ priv fn parse_opts(args: Vec<str>, start_idx: u64) -> CliOpts {
     let device: str = "auto"
     let max_tokens: u64 = 0u64
     let ctx_len: u64 = 1024u64
-    let threads: u64 = 0u64
     let use_chat: bool = false
     let temp: f32 = 0.0f32
     let top_k: u64 = 40u64
@@ -152,10 +152,6 @@ priv fn parse_opts(args: Vec<str>, start_idx: u64) -> CliOpts {
             let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
             match r { .Some(v) => { ctx_len = v }, .None => () }
             i = i + 2u64
-        } else if a == "--threads" && i + 1u64 < args.len() {
-            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
-            match r { .Some(v) => { threads = v }, .None => () }
-            i = i + 2u64
         } else if a == "--device" && i + 1u64 < args.len() {
             device = args[i + 1u64].clone()
             i = i + 2u64
@@ -179,7 +175,6 @@ priv fn parse_opts(args: Vec<str>, start_idx: u64) -> CliOpts {
         device: move device,
         max_tokens: max_tokens,
         ctx_len: ctx_len,
-        threads: threads,
         use_chat: use_chat,
         sampler: inluce.model.SamplerConfig {
             temp: temp,
@@ -199,7 +194,7 @@ priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, inluce
     let model_path: str = args[1u64].clone()
     let opts = parse_opts(args, 2u64)
 
-    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be_res = try inluce.backend.init_backend(opts.device)
     let be: inluce.backend.BackendState = match be_res {
         .Ok(b) => b,
         .Err(e) => {
@@ -268,7 +263,7 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tas
     let opts = parse_opts(args, 2u64)
     let prompt: str = if opts.prompt.len() > 0u64 { opts.prompt.clone() } else { "Hello" }
 
-    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be_res = try inluce.backend.init_backend(opts.device)
     let be: inluce.backend.BackendState = match be_res {
         .Ok(b) => b,
         .Err(e) => {
@@ -399,7 +394,7 @@ priv fn cmd_chat(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.ta
     let model_path: str = args[1u64].clone()
     let opts = parse_opts(args, 2u64)
 
-    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be_res = try inluce.backend.init_backend(opts.device)
     let be: inluce.backend.BackendState = match be_res {
         .Ok(b) => b,
         .Err(e) => {
@@ -561,7 +556,7 @@ priv fn cmd_agents(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.
     let model_path: str = args[1u64].clone()
     let opts = parse_opts(args, 2u64)
 
-    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be_res = try inluce.backend.init_backend(opts.device)
     let be: inluce.backend.BackendState = match be_res {
         .Ok(b) => b,
         .Err(e) => {
@@ -708,7 +703,7 @@ priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.t
     let model_path: str = args[1u64].clone()
     let opts = parse_opts(args, 2u64)
 
-    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be_res = try inluce.backend.init_backend(opts.device)
     let be: inluce.backend.BackendState = match be_res {
         .Ok(b) => b,
         .Err(e) => {
@@ -829,6 +824,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         return 0u8
     }
     let cmd: str = args[0u64].clone()
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    let k: u64 = 1u64
+    while k < args.len() {
+        if args[k] == "--threads" {
+            write_str("error: --threads was removed. Set the thread count with LUCE_THREADS=N, for example: LUCE_THREADS=4 inluce run model.gguf --prompt \"...\"\n")
+            return 1u8
+        }
+        k = k + 1u64
+    }
     provide { inluce.gpu_cuda.DynLib } {
         if cmd == "info" {
             return cmd_info(args)
