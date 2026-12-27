@@ -1,0 +1,12 @@
+# Models and caches
+models/
+cache/
+*.gguf
+*.inluce-kv
+
+# Toolchain and build outputs
+.toolchain/
+.luce/
+inluce
+*.o
+*.a

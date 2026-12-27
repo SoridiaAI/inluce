@@ -1,0 +1,381 @@
+namespace inluce.tokenizer;
+
+// Real BPE/GGUF tokenizer & auto-detected chat template formatter for Inluce (Soridia).
+// Supports GPT-2 byte-level BPE (SmolLM2, Qwen2, Llama 3) and SentencePiece fallback.
+
+@derive(Copy)
+pub enum ChatFormat {
+    ChatML,
+    Llama3,
+    Mistral,
+    Raw
+}
+
+pub struct Tokenizer {
+    is_gpt2: bool,
+    chat_format: ChatFormat,
+    bos_id: u32,
+    eos_id: u32,
+    add_bos: bool,
+    tokens: Vec<str>,
+    token_to_id: Map<str, u32>,
+    merge_ranks: Map<str, u32>,
+    byte_to_cp: Vec<u32>,
+    cp_to_byte: Vec<i32>,
+    specials: Vec<str>
+}
+
+pub fn detect_chat_format(h: inluce.gguf.GgufHeader) -> ChatFormat {
+    if h.chat_template.contains("<|im_start|>") { return ChatFormat.ChatML }
+    if h.chat_template.contains("<|start_header_id|>") { return ChatFormat.Llama3 }
+    if h.chat_template.contains("[INST]") { return ChatFormat.Mistral }
+    if h.arch == "qwen2" || h.arch == "qwen3" { return ChatFormat.ChatML }
+    if h.model_name.contains("SmolLM") || h.model_name.contains("Smollm") { return ChatFormat.ChatML }
+    if h.model_name.contains("Mistral") || h.model_name.contains("mistral") { return ChatFormat.Mistral }
+    ChatFormat.Raw
+}
+
+pub fn chat_format_name(cf: ChatFormat) -> str {
+    match cf {
+        ChatFormat.ChatML => "chatml (<|im_start|>)",
+        ChatFormat.Llama3 => "llama3 (<|start_header_id|>)",
+        ChatFormat.Mistral => "mistral ([INST])",
+        ChatFormat.Raw => "raw"
+    }
+}
+
+pub fn format_system_prefix(cf: ChatFormat, system_msg: str) -> str {
+    match cf {
+        ChatFormat.ChatML => "<|im_start|>system\n${system_msg}<|im_end|>\n",
+        ChatFormat.Llama3 => "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\n${system_msg}<|eot_id|>",
+        ChatFormat.Mistral => "[INST] ${system_msg}\n\n",
+        ChatFormat.Raw => "${system_msg}\n\n"
+    }
+}
+
+pub fn format_user_turn(cf: ChatFormat, user_msg: str) -> str {
+    match cf {
+        ChatFormat.ChatML => "<|im_start|>user\n${user_msg}<|im_end|>\n<|im_start|>assistant\n",
+        ChatFormat.Llama3 => "<|start_header_id|>user<|end_header_id|>\n\n${user_msg}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+        ChatFormat.Mistral => "[INST] ${user_msg} [/INST]",
+        ChatFormat.Raw => "User: ${user_msg}\nAssistant:"
+    }
+}
+
+pub fn format_turn_close(cf: ChatFormat) -> str {
+    match cf {
+        ChatFormat.ChatML => "<|im_end|>\n",
+        ChatFormat.Llama3 => "<|eot_id|>",
+        ChatFormat.Mistral => "</s>",
+        ChatFormat.Raw => "\n"
+    }
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn cp_to_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    push_utf8_cp(mut b, cp)
+    let r = try b.to_str()
+    match r {
+        .Ok(s) => s,
+        .Err(_) => ""
+    }
+}
+
+pub fn build(h: inluce.gguf.GgufHeader) -> Tokenizer {
+    let is_gpt2: bool = h.tok_model == "gpt2"
+    let cf: ChatFormat = detect_chat_format(h)
+    let byte_to_cp: Vec<u32> = Vec.filled(256u64, 0u32)
+    let cp_to_byte: Vec<i32> = Vec.filled(384u64, -1i32)
+
+    let n_extra: u32 = 0u32
+    let b: u64 = 0u64
+    while b < 256u64 {
+        let is_direct: bool = (b >= 33u64 && b <= 126u64) || (b >= 161u64 && b <= 172u64) || (b >= 174u64 && b <= 255u64)
+        let cp: u32 = if is_direct {
+            b.to_u32()
+        } else {
+            let v: u32 = 256u32 + n_extra
+            n_extra = n_extra + 1u32
+            v
+        }
+        byte_to_cp[b] = cp
+        cp_to_byte[cp.to_u64()] = b.to_i32()
+        b = b + 1u64
+    }
+
+    let token_to_id: Map<str, u32> = Map.new()
+    let tokens: Vec<str> = Vec.with_capacity(h.tokens.len())
+    let specials: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < h.tokens.len() {
+        let t: str = h.tokens[i].clone()
+        token_to_id.insert(t.clone(), i.to_u32())
+        if t.starts_with("<|") && t.ends_with("|>") && t.len() >= 5u64 && t.len() <= 32u64 {
+            specials.push(t.clone())
+        }
+        tokens.push(move t)
+        i = i + 1u64
+    }
+
+    let merge_ranks: Map<str, u32> = Map.new()
+    let mi: u64 = 0u64
+    while mi < h.merges.len() {
+        merge_ranks.insert(h.merges[mi].clone(), mi.to_u32())
+        mi = mi + 1u64
+    }
+
+    Tokenizer {
+        is_gpt2: is_gpt2,
+        chat_format: cf,
+        bos_id: h.bos_id,
+        eos_id: h.eos_id,
+        add_bos: h.add_bos,
+        tokens: move tokens,
+        token_to_id: move token_to_id,
+        merge_ranks: move merge_ranks,
+        byte_to_cp: move byte_to_cp,
+        cp_to_byte: move cp_to_byte,
+        specials: move specials
+    }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b >= 128u8
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn pretokenize(text: str) -> Vec<str> {
+    let raw: [u8] = text
+    let n: u64 = raw.len()
+    let pieces: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        let c: u8 = raw[i]
+        if c == 10u8 || c == 13u8 {
+            i = i + 1u64
+        } else if c == 32u8 {
+            i = i + 1u64
+            if i < n && is_ascii_alpha(raw[i]) {
+                while i < n && is_ascii_alpha(raw[i]) {
+                    i = i + 1u64
+                }
+            } else if i < n && is_ascii_digit(raw[i]) {
+                let dcnt: u64 = 0u64
+                while i < n && is_ascii_digit(raw[i]) && dcnt < 3u64 {
+                    i = i + 1u64
+                    dcnt = dcnt + 1u64
+                }
+            } else if i < n && raw[i] != 32u8 && raw[i] != 10u8 && raw[i] != 13u8 {
+                i = i + 1u64
+            } else {
+                while i < n && raw[i] == 32u8 {
+                    i = i + 1u64
+                }
+            }
+        } else if is_ascii_alpha(c) {
+            while i < n && is_ascii_alpha(raw[i]) {
+                i = i + 1u64
+            }
+        } else if is_ascii_digit(c) {
+            let dcnt: u64 = 0u64
+            while i < n && is_ascii_digit(raw[i]) && dcnt < 3u64 {
+                i = i + 1u64
+                dcnt = dcnt + 1u64
+            }
+        } else {
+            i = i + 1u64
+        }
+        let s_res = try std.text.from_utf8_slice(raw[start..i])
+        match s_res {
+            .Ok(s) => pieces.push(move s),
+            .Err(_) => ()
+        }
+    }
+    pieces
+}
+
+priv fn bpe_encode_piece(tok: Tokenizer, piece: str, mut out: Vec<u32>) {
+    let raw: [u8] = piece
+    if raw.len() == 0u64 { return () }
+
+    let syms: Vec<str> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let cp: u32 = if tok.is_gpt2 { tok.byte_to_cp[raw[i].to_u64()] } else { raw[i].to_u32() }
+        syms.push(cp_to_str(cp))
+        i = i + 1u64
+    }
+
+    while syms.len() > 1u64 {
+        let best_rank: u32 = 4294967295u32
+        let best_idx: u64 = 0u64
+        let found: bool = false
+        let j: u64 = 0u64
+        while j + 1u64 < syms.len() {
+            let pair_key: str = "${syms[j]} ${syms[j + 1u64]}"
+            let r_opt = tok.merge_ranks.lookup(pair_key)
+            match r_opt {
+                .Some(rank) => {
+                    if rank < best_rank {
+                        best_rank = rank
+                        best_idx = j
+                        found = true
+                    }
+                },
+                .None => ()
+            }
+            j = j + 1u64
+        }
+        if !found { break }
+
+        let merged: str = "${syms[best_idx]}${syms[best_idx + 1u64]}"
+        let next_syms: Vec<str> = Vec.with_capacity(syms.len() - 1u64)
+        let k: u64 = 0u64
+        while k < syms.len() {
+            if k == best_idx {
+                next_syms.push(merged.clone())
+                k = k + 2u64
+            } else {
+                next_syms.push(syms[k].clone())
+                k = k + 1u64
+            }
+        }
+        syms = move next_syms
+    }
+
+    let s_i: u64 = 0u64
+    while s_i < syms.len() {
+        let id_opt = tok.token_to_id.lookup(syms[s_i])
+        match id_opt {
+            .Some(id) => out.push(id),
+            .None => ()
+        }
+        s_i = s_i + 1u64
+    }
+}
+
+pub fn encode(tok: Tokenizer, text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    if tok.add_bos {
+        out.push(tok.bos_id)
+    }
+
+    let pos: u64 = 0u64
+    let n: u64 = text.len()
+    while pos < n {
+        let best_pos: u64 = n
+        let best_sp_idx: u64 = 0u64
+        let found_sp: bool = false
+
+        // Fast check: only scan specials if "<|" appears from pos onward
+        let marker_res = try text.find_from("<|", pos)
+        match marker_res {
+            .Ok(_) => {
+                let si: u64 = 0u64
+                while si < tok.specials.len() {
+                    let sp: str = tok.specials[si].clone()
+                    let f_res = try text.find_from(sp, pos)
+                    match f_res {
+                        .Ok(at) => {
+                            if at < best_pos {
+                                best_pos = at
+                                best_sp_idx = si
+                                found_sp = true
+                            }
+                        },
+                        .Err(_) => ()
+                    }
+                    si = si + 1u64
+                }
+            },
+            .Err(_) => ()
+        }
+
+        if best_pos > pos {
+            let chunk: str = text[pos..best_pos].clone()
+            let pieces: Vec<str> = pretokenize(chunk)
+            let pi: u64 = 0u64
+            while pi < pieces.len() {
+                bpe_encode_piece(tok, pieces[pi].clone(), mut out)
+                pi = pi + 1u64
+            }
+        }
+
+        if found_sp {
+            let sp: str = tok.specials[best_sp_idx].clone()
+            let id_opt = tok.token_to_id.lookup(sp)
+            match id_opt {
+                .Some(id) => out.push(id),
+                .None => ()
+            }
+            pos = best_pos + sp.len()
+        } else {
+            pos = n
+        }
+    }
+
+    out
+}
+
+pub fn decode_token_bytes(tok: Tokenizer, id: u32) -> Vec<u8> {
+    let idx: u64 = id.to_u64()
+    if idx >= tok.tokens.len() {
+        return Vec.new()
+    }
+    let piece: str = tok.tokens[idx].clone()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(piece.len())
+    if !tok.is_gpt2 {
+        for cp: u32 in piece.chars() {
+            if cp == 9601u32 {
+                out.push_byte(32u8)
+            } else {
+                push_utf8_cp(mut out, cp)
+            }
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    for cp: u32 in piece.chars() {
+        if cp < 384u32 {
+            let bv: i32 = tok.cp_to_byte[cp.to_u64()]
+            if bv >= 0i32 {
+                out.push_byte(bv.to_u8())
+            } else {
+                push_utf8_cp(mut out, cp)
+            }
+        } else {
+            push_utf8_cp(mut out, cp)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn is_eos_or_stop(tok: Tokenizer, id: u32) -> bool {
+    if id == tok.eos_id { return true }
+    let idx: u64 = id.to_u64()
+    if idx >= tok.tokens.len() { return false }
+    let t: str = tok.tokens[idx].clone()
+    t == "<|im_end|>" || t == "<|endoftext|>" || t == "<|eot_id|>" || t == "</s>"
+}

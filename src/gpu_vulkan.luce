@@ -1,0 +1,64 @@
+namespace inluce.gpu_vulkan;
+
+// Dynamic Vulkan runtime loader for Inluce (Soridia).
+// Uses dlopen("libvulkan.so.1") at runtime with ZERO link-time GPU dependencies.
+
+pub struct VulkanProbe {
+    loader_found: bool,
+    ready: bool,
+    handle: u64,
+    fn_create_instance: u64,
+    fn_enum_devices: u64,
+    fn_device_props: u64,
+    fn_create_device: u64,
+    fn_destroy_instance: u64,
+    status_msg: str
+}
+
+pub fn probe() -> VulkanProbe needs { inluce.gpu_cuda.DynLib } {
+    let h: u64 = inluce.gpu_cuda.DynLib.dlopen(c"libvulkan.so.1", 1i32)
+    if h == 0u64 {
+        return VulkanProbe {
+            loader_found: false,
+            ready: false,
+            handle: 0u64,
+            fn_create_instance: 0u64,
+            fn_enum_devices: 0u64,
+            fn_device_props: 0u64,
+            fn_create_device: 0u64,
+            fn_destroy_instance: 0u64,
+            status_msg: "libvulkan.so.1 not found (no Vulkan loader installed)"
+        }
+    }
+
+    let f_ci: u64 = inluce.gpu_cuda.DynLib.dlsym(h, c"vkCreateInstance")
+    let f_ed: u64 = inluce.gpu_cuda.DynLib.dlsym(h, c"vkEnumeratePhysicalDevices")
+    let f_dp: u64 = inluce.gpu_cuda.DynLib.dlsym(h, c"vkGetPhysicalDeviceProperties")
+    let f_cd: u64 = inluce.gpu_cuda.DynLib.dlsym(h, c"vkCreateDevice")
+    let f_di: u64 = inluce.gpu_cuda.DynLib.dlsym(h, c"vkDestroyInstance")
+
+    let syms_ok: bool = f_ci != 0u64 && f_ed != 0u64 && f_dp != 0u64 && f_cd != 0u64 && f_di != 0u64
+    let msg: str = if syms_ok {
+        "libvulkan.so.1 loader found (compute symbols resolved; no active Vulkan GPU compute pipeline on CPU-only host)"
+    } else {
+        "libvulkan.so.1 found, but required Vulkan compute symbols are missing"
+    }
+
+    VulkanProbe {
+        loader_found: true,
+        ready: false,
+        handle: h,
+        fn_create_instance: f_ci,
+        fn_enum_devices: f_ed,
+        fn_device_props: f_dp,
+        fn_create_device: f_cd,
+        fn_destroy_instance: f_di,
+        status_msg: move msg
+    }
+}
+
+pub fn close_probe(p: VulkanProbe) needs { inluce.gpu_cuda.DynLib } {
+    if p.handle != 0u64 {
+        let _ = inluce.gpu_cuda.DynLib.dlclose(p.handle)
+    }
+}

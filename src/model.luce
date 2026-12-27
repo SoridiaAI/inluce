@@ -1,0 +1,749 @@
+namespace inluce.model;
+
+// Transformer engine for Inluce (Soridia):
+//   - Multi-architecture: Llama, SmolLM2, Mistral, Qwen2/Qwen3 (QKV biases, GQA, NeoX/interleaved RoPE)
+//   - True batched prefill (prefill_tokens) + zero-allocation fused single-token decode (forward_token)
+//   - Fused Q+K+V and Gate+Up parallel dispatches (4 barriers/layer instead of 7)
+//   - Full sampling: temp, top-k, top-p, repeat-penalty, seed
+//   - Multi-agent shared-prefix KV reuse & binary disk prefix cache (--cache-dir)
+
+@derive(Copy)
+pub struct LayerWeights {
+    attn_norm: inluce.gguf.TensorRef,
+    wq: inluce.gguf.TensorRef,
+    wk: inluce.gguf.TensorRef,
+    wv: inluce.gguf.TensorRef,
+    wo: inluce.gguf.TensorRef,
+    bq: inluce.gguf.TensorRef,
+    bk: inluce.gguf.TensorRef,
+    bv: inluce.gguf.TensorRef,
+    ffn_norm: inluce.gguf.TensorRef,
+    w_gate: inluce.gguf.TensorRef,
+    w_up: inluce.gguf.TensorRef,
+    w_down: inluce.gguf.TensorRef
+}
+
+pub struct Model {
+    arch: str,
+    model_name: str,
+    neox_rope: bool,
+    n_layers: u64,
+    context_length: u64,
+    dim: u64,
+    hidden_dim: u64,
+    n_heads: u64,
+    n_kv_heads: u64,
+    head_dim: u64,
+    kv_dim: u64,
+    vocab_size: u64,
+    rope_freq_base: f32,
+    rope_scale: f32,
+    rms_eps: f32,
+    token_embd: inluce.gguf.TensorRef,
+    output_norm: inluce.gguf.TensorRef,
+    output: inluce.gguf.TensorRef,
+    layers: Vec<LayerWeights>
+}
+
+pub struct KvCache {
+    n_layers: u64,
+    max_seq: u64,
+    kv_dim: u64,
+    len: u64,
+    k_cache: Vec<f32>,
+    v_cache: Vec<f32>
+}
+
+pub struct RunState {
+    x: Vec<f32>,
+    xb: Vec<f32>,
+    xb2: Vec<f32>,
+    qkv: Vec<f32>,
+    att: Vec<f32>,
+    gate_up: Vec<f32>,
+    logits: Vec<f32>,
+    x_scales: Vec<f32>,
+    x_sums: Vec<i32>,
+    x_qs: Vec<i8>
+}
+
+@derive(Copy)
+pub struct SamplerConfig {
+    temp: f32,
+    top_k: u64,
+    top_p: f32,
+    repeat_penalty: f32,
+    seed: u64
+}
+
+pub fn load_model(h: inluce.gguf.GgufHeader) -> Model fails { inluce.gguf.GgufError } {
+    let token_embd = inluce.gguf.require_tensor(h, "token_embd.weight")?
+    let output_norm = inluce.gguf.require_tensor(h, "output_norm.weight")?
+    let out_opt = inluce.gguf.find_tensor(h, "output.weight")
+    let output = if out_opt.valid { out_opt } else { token_embd }
+
+    let layers: Vec<LayerWeights> = Vec.with_capacity(h.n_layers)
+    let l: u64 = 0u64
+    while l < h.n_layers {
+        let p: str = "blk.${l}"
+        layers.push(LayerWeights {
+            attn_norm: inluce.gguf.require_tensor(h, "${p}.attn_norm.weight")?,
+            wq: inluce.gguf.require_tensor(h, "${p}.attn_q.weight")?,
+            wk: inluce.gguf.require_tensor(h, "${p}.attn_k.weight")?,
+            wv: inluce.gguf.require_tensor(h, "${p}.attn_v.weight")?,
+            wo: inluce.gguf.require_tensor(h, "${p}.attn_output.weight")?,
+            bq: inluce.gguf.find_tensor(h, "${p}.attn_q.bias"),
+            bk: inluce.gguf.find_tensor(h, "${p}.attn_k.bias"),
+            bv: inluce.gguf.find_tensor(h, "${p}.attn_v.bias"),
+            ffn_norm: inluce.gguf.require_tensor(h, "${p}.ffn_norm.weight")?,
+            w_gate: inluce.gguf.require_tensor(h, "${p}.ffn_gate.weight")?,
+            w_up: inluce.gguf.require_tensor(h, "${p}.ffn_up.weight")?,
+            w_down: inluce.gguf.require_tensor(h, "${p}.ffn_down.weight")?
+        })
+        l = l + 1u64
+    }
+
+    let head_dim: u64 = h.dim / h.n_heads
+    let kv_dim: u64 = h.n_kv_heads * head_dim
+    let neox_rope: bool = h.arch == "qwen2" || h.arch == "qwen3" || h.arch == "phi3"
+
+    Model {
+        arch: h.arch.clone(),
+        model_name: h.model_name.clone(),
+        neox_rope: neox_rope,
+        n_layers: h.n_layers,
+        context_length: h.context_length,
+        dim: h.dim,
+        hidden_dim: h.hidden_dim,
+        n_heads: h.n_heads,
+        n_kv_heads: h.n_kv_heads,
+        head_dim: head_dim,
+        kv_dim: kv_dim,
+        vocab_size: h.vocab_size,
+        rope_freq_base: h.rope_freq_base,
+        rope_scale: h.rope_scale,
+        rms_eps: h.rms_eps,
+        token_embd: token_embd,
+        output_norm: output_norm,
+        output: output,
+        layers: move layers
+    }
+}
+
+pub fn new_kv_cache(m: Model, max_seq: u64) -> KvCache {
+    let total: u64 = m.n_layers * max_seq * m.kv_dim
+    KvCache {
+        n_layers: m.n_layers,
+        max_seq: max_seq,
+        kv_dim: m.kv_dim,
+        len: 0u64,
+        k_cache: Vec.filled(total, 0.0f32),
+        v_cache: Vec.filled(total, 0.0f32)
+    }
+}
+
+pub fn new_run_state(m: Model, max_seq: u64) -> RunState {
+    let max_dim: u64 = if m.hidden_dim > m.dim { m.hidden_dim } else { m.dim }
+    let max_blocks: u64 = max_dim / 32u64 + 1u64
+    RunState {
+        x: Vec.filled(m.dim, 0.0f32),
+        xb: Vec.filled(m.dim, 0.0f32),
+        xb2: Vec.filled(m.dim, 0.0f32),
+        qkv: Vec.filled(m.dim + 2u64 * m.kv_dim, 0.0f32),
+        att: Vec.filled(max_seq, 0.0f32),
+        gate_up: Vec.filled(2u64 * m.hidden_dim, 0.0f32),
+        logits: Vec.filled(m.vocab_size, 0.0f32),
+        x_scales: Vec.filled(max_blocks, 0.0f32),
+        x_sums: Vec.filled(max_blocks, 0i32),
+        x_qs: Vec.filled(max_dim + 32u64, 0i8)
+    }
+}
+
+// ---------- Zero-Allocation Fused Single-Token Decode Forward Pass ----------
+
+@overflow(wrap)
+pub fn forward_token(
+    data: [u8],
+    lut: [f32],
+    m: Model,
+    mut st: RunState,
+    mut kv: KvCache,
+    token: u32,
+    pos: u64,
+    compute_logits: bool
+) needs { std.tasks.Tasks } {
+    let dim: u64 = m.dim
+    let hidden_dim: u64 = m.hidden_dim
+    let kv_dim: u64 = m.kv_dim
+    let qkv_len: u64 = dim + 2u64 * kv_dim
+    let k_off_qkv: u64 = dim
+    let v_off_qkv: u64 = dim + kv_dim
+    let head_dim: u64 = m.head_dim
+    let n_heads: u64 = m.n_heads
+    let n_kv_heads: u64 = m.n_kv_heads
+    let kv_mul: u64 = n_heads / n_kv_heads
+    let inv_sqrt_hd: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let n_dim_blocks: u64 = dim / 32u64
+    let n_hid_blocks: u64 = hidden_dim / 32u64
+
+    inluce.backend.dequant_row(data, lut, m.token_embd, token.to_u64(), mut st.x.slice_mut(0u64, dim), 0u64)
+
+    let l: u64 = 0u64
+    while l < m.n_layers {
+        let lw = m.layers[l]
+
+        // 1. Attention RMSNorm + Q8_0 activation quant + FUSED Q+K+V (1 barrier!)
+        inluce.backend.rmsnorm(mut st.xb.slice_mut(0u64, dim), 0u64, st.x.view_of(), 0u64, data, lut, lw.attn_norm, dim, m.rms_eps)
+        inluce.backend.quantize_q8_0(st.xb.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_dim_blocks), mut st.x_sums.slice_mut(0u64, n_dim_blocks), 0u64, mut st.x_qs.slice_mut(0u64, dim), 0u64, dim)
+        inluce.backend.matvec_fused3(data, lut, lw.wq, lw.wk, lw.wv, st.xb.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.qkv.slice_mut(0u64, qkv_len))
+
+        inluce.backend.add_bias_1d(mut st.qkv.slice_mut(0u64, qkv_len), 0u64, data, lut, lw.bq, dim)
+        inluce.backend.add_bias_1d(mut st.qkv.slice_mut(0u64, qkv_len), k_off_qkv, data, lut, lw.bk, kv_dim)
+        inluce.backend.add_bias_1d(mut st.qkv.slice_mut(0u64, qkv_len), v_off_qkv, data, lut, lw.bv, kv_dim)
+
+        // Apply RoPE directly in-place on fused qkv buffer
+        inluce.backend.rope_apply_qkv(
+            mut st.qkv.slice_mut(0u64, qkv_len), 0u64, k_off_qkv,
+            pos, n_heads, n_kv_heads, head_dim, m.rope_freq_base, m.rope_scale, m.neox_rope
+        )
+
+        let layer_kv_base: u64 = l * kv.max_seq * kv_dim
+        let cur_kv_off: u64 = layer_kv_base + pos * kv_dim
+        let ki: u64 = 0u64
+        while ki < kv_dim {
+            kv.k_cache[cur_kv_off + ki] = st.qkv[k_off_qkv + ki]
+            kv.v_cache[cur_kv_off + ki] = st.qkv[v_off_qkv + ki]
+            ki = ki + 1u64
+        }
+
+        // 2. Grouped-Query Attention with SIMD f32x8
+        let seq_len: u64 = pos + 1u64
+        let h: u64 = 0u64
+        while h < n_heads {
+            let q_off: u64 = h * head_dim
+            let kv_h: u64 = h / kv_mul
+            let kv_h_off: u64 = kv_h * head_dim
+
+            let t: u64 = 0u64
+            while t < seq_len {
+                let k_off: u64 = layer_kv_base + t * kv_dim + kv_h_off
+                let score: f32 = inluce.backend.dot_f32_simd(st.qkv.view_of(), q_off, kv.k_cache.view_of(), k_off, head_dim)
+                st.att[t] = score * inv_sqrt_hd
+                t = t + 1u64
+            }
+
+            inluce.backend.softmax_inplace(mut st.att.slice_mut(0u64, seq_len), seq_len)
+
+            let z: u64 = 0u64
+            while z < head_dim {
+                st.xb[q_off + z] = 0.0f32
+                z = z + 1u64
+            }
+
+            let t2: u64 = 0u64
+            while t2 < seq_len {
+                let a: f32 = st.att[t2]
+                let v_off: u64 = layer_kv_base + t2 * kv_dim + kv_h_off
+                inluce.backend.axpy_f32_simd(mut st.xb.slice_mut(0u64, dim), q_off, kv.v_cache.view_of(), v_off, a, head_dim)
+                t2 = t2 + 1u64
+            }
+            h = h + 1u64
+        }
+
+        // 3. Wo projection + residual (barrier 2)
+        inluce.backend.quantize_q8_0(st.xb.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_dim_blocks), mut st.x_sums.slice_mut(0u64, n_dim_blocks), 0u64, mut st.x_qs.slice_mut(0u64, dim), 0u64, dim)
+        inluce.backend.matvec(data, lut, lw.wo, st.xb.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.xb2.slice_mut(0u64, dim))
+        inluce.backend.vec_add_inplace(mut st.x.slice_mut(0u64, dim), 0u64, st.xb2.view_of(), 0u64, dim)
+
+        // 4. FFN RMSNorm + FUSED Gate+Up (barrier 3!) + SwiGLU
+        inluce.backend.rmsnorm(mut st.xb.slice_mut(0u64, dim), 0u64, st.x.view_of(), 0u64, data, lut, lw.ffn_norm, dim, m.rms_eps)
+        inluce.backend.quantize_q8_0(st.xb.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_dim_blocks), mut st.x_sums.slice_mut(0u64, n_dim_blocks), 0u64, mut st.x_qs.slice_mut(0u64, dim), 0u64, dim)
+        inluce.backend.matvec_fused2(data, lut, lw.w_gate, lw.w_up, st.xb.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.gate_up.slice_mut(0u64, 2u64 * hidden_dim))
+        inluce.backend.swiglu_fused(mut st.gate_up.slice_mut(0u64, 2u64 * hidden_dim), hidden_dim)
+
+        // 5. FFN Down + residual (barrier 4)
+        inluce.backend.quantize_q8_0(st.gate_up.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_hid_blocks), mut st.x_sums.slice_mut(0u64, n_hid_blocks), 0u64, mut st.x_qs.slice_mut(0u64, hidden_dim), 0u64, hidden_dim)
+        inluce.backend.matvec(data, lut, lw.w_down, st.gate_up.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.xb.slice_mut(0u64, dim))
+        inluce.backend.vec_add_inplace(mut st.x.slice_mut(0u64, dim), 0u64, st.xb.view_of(), 0u64, dim)
+
+        l = l + 1u64
+    }
+
+    kv.len = pos + 1u64
+
+    if compute_logits {
+        inluce.backend.rmsnorm(mut st.xb.slice_mut(0u64, dim), 0u64, st.x.view_of(), 0u64, data, lut, m.output_norm, dim, m.rms_eps)
+        inluce.backend.quantize_q8_0(st.xb.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_dim_blocks), mut st.x_sums.slice_mut(0u64, n_dim_blocks), 0u64, mut st.x_qs.slice_mut(0u64, dim), 0u64, dim)
+        inluce.backend.matvec(data, lut, m.output, st.xb.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.logits.slice_mut(0u64, m.vocab_size))
+    }
+}
+
+// ---------- Batched Prefill (Processes B prompt tokens per weight load!) ----------
+
+@overflow(wrap)
+priv fn transpose_rm_to_tm(rm: [f32], mut tm: [f32], rows: u64, batch: u64) {
+    let r: u64 = 0u64
+    while r < rows {
+        let rb: u64 = r * batch
+        let ti: u64 = 0u64
+        while ti < batch {
+            tm[ti * rows + r] = rm[rb + ti]
+            ti = ti + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn prefill_tokens(
+    data: [u8],
+    lut: [f32],
+    m: Model,
+    mut st: RunState,
+    mut kv: KvCache,
+    tokens: [u32],
+    start_pos: u64,
+    compute_last_logits: bool
+) needs { std.tasks.Tasks } {
+    let n_toks: u64 = tokens.len()
+    if n_toks == 0u64 { return () }
+    if n_toks == 1u64 {
+        forward_token(data, lut, m, mut st, mut kv, tokens[0u64], start_pos, compute_last_logits)
+        return ()
+    }
+
+    let max_batch: u64 = 32u64
+    let dim: u64 = m.dim
+    let hidden_dim: u64 = m.hidden_dim
+    let kv_dim: u64 = m.kv_dim
+    let head_dim: u64 = m.head_dim
+    let n_heads: u64 = m.n_heads
+    let n_kv_heads: u64 = m.n_kv_heads
+    let kv_mul: u64 = n_heads / n_kv_heads
+    let inv_sqrt_hd: f32 = 1.0f32 / std.f32.sqrt(head_dim.to_f32())
+    let max_dim: u64 = if hidden_dim > dim { hidden_dim } else { dim }
+
+    let alloc_b: u64 = if n_toks < max_batch { n_toks } else { max_batch }
+    let x_b: Vec<f32> = Vec.filled(alloc_b * dim, 0.0f32)
+    let xb_b: Vec<f32> = Vec.filled(alloc_b * dim, 0.0f32)
+    let q_rm: Vec<f32> = Vec.filled(dim * alloc_b, 0.0f32)
+    let k_rm: Vec<f32> = Vec.filled(kv_dim * alloc_b, 0.0f32)
+    let v_rm: Vec<f32> = Vec.filled(kv_dim * alloc_b, 0.0f32)
+    let q_b: Vec<f32> = Vec.filled(alloc_b * dim, 0.0f32)
+    let k_b: Vec<f32> = Vec.filled(alloc_b * kv_dim, 0.0f32)
+    let v_b: Vec<f32> = Vec.filled(alloc_b * kv_dim, 0.0f32)
+    let hb_rm: Vec<f32> = Vec.filled(hidden_dim * alloc_b, 0.0f32)
+    let hb2_rm: Vec<f32> = Vec.filled(hidden_dim * alloc_b, 0.0f32)
+    let hb_b: Vec<f32> = Vec.filled(alloc_b * hidden_dim, 0.0f32)
+    let xs_b: Vec<f32> = Vec.filled(alloc_b * (max_dim / 32u64 + 1u64), 0.0f32)
+    let xsum_b: Vec<i32> = Vec.filled(alloc_b * (max_dim / 32u64 + 1u64), 0i32)
+    let xq_b: Vec<i8> = Vec.filled(alloc_b * (max_dim + 32u64), 0i8)
+
+    let off: u64 = 0u64
+    while off < n_toks {
+        let rem: u64 = n_toks - off
+        let B: u64 = if rem < max_batch { rem } else { max_batch }
+
+        let ti: u64 = 0u64
+        while ti < B {
+            inluce.backend.dequant_row(data, lut, m.token_embd, tokens[off + ti].to_u64(), mut x_b.slice_mut(0u64, B * dim), ti * dim)
+            ti = ti + 1u64
+        }
+
+        let n_dim_blocks: u64 = dim / 32u64
+        let n_hid_blocks: u64 = hidden_dim / 32u64
+
+        let l: u64 = 0u64
+        while l < m.n_layers {
+            let lw = m.layers[l]
+
+            let t1: u64 = 0u64
+            while t1 < B {
+                inluce.backend.rmsnorm(mut xb_b.slice_mut(0u64, B * dim), t1 * dim, x_b.view_of(), t1 * dim, data, lut, lw.attn_norm, dim, m.rms_eps)
+                inluce.backend.quantize_q8_0(xb_b.view_of(), t1 * dim, mut xs_b.slice_mut(0u64, B * n_dim_blocks), mut xsum_b.slice_mut(0u64, B * n_dim_blocks), t1 * n_dim_blocks, mut xq_b.slice_mut(0u64, B * dim), t1 * dim, dim)
+                t1 = t1 + 1u64
+            }
+
+            inluce.backend.matvec_batch(data, lut, lw.wq, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut q_rm.slice_mut(0u64, dim * B))
+            inluce.backend.matvec_batch(data, lut, lw.wk, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut k_rm.slice_mut(0u64, kv_dim * B))
+            inluce.backend.matvec_batch(data, lut, lw.wv, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut v_rm.slice_mut(0u64, kv_dim * B))
+
+            transpose_rm_to_tm(q_rm.view_of(), mut q_b.slice_mut(0u64, B * dim), dim, B)
+            transpose_rm_to_tm(k_rm.view_of(), mut k_b.slice_mut(0u64, B * kv_dim), kv_dim, B)
+            transpose_rm_to_tm(v_rm.view_of(), mut v_b.slice_mut(0u64, B * kv_dim), kv_dim, B)
+
+            let layer_kv_base: u64 = l * kv.max_seq * kv_dim
+            let t2: u64 = 0u64
+            while t2 < B {
+                let pos: u64 = start_pos + off + t2
+                inluce.backend.add_bias_1d(mut q_b.slice_mut(0u64, B * dim), t2 * dim, data, lut, lw.bq, dim)
+                inluce.backend.add_bias_1d(mut k_b.slice_mut(0u64, B * kv_dim), t2 * kv_dim, data, lut, lw.bk, kv_dim)
+                inluce.backend.add_bias_1d(mut v_b.slice_mut(0u64, B * kv_dim), t2 * kv_dim, data, lut, lw.bv, kv_dim)
+
+                inluce.backend.rope_apply(
+                    mut q_b.slice_mut(0u64, B * dim), t2 * dim,
+                    mut k_b.slice_mut(0u64, B * kv_dim), t2 * kv_dim,
+                    pos, n_heads, n_kv_heads, head_dim, m.rope_freq_base, m.rope_scale, m.neox_rope
+                )
+
+                let cur_kv_off: u64 = layer_kv_base + pos * kv_dim
+                let kb_off: u64 = t2 * kv_dim
+                let ki: u64 = 0u64
+                while ki < kv_dim {
+                    kv.k_cache[cur_kv_off + ki] = k_b[kb_off + ki]
+                    kv.v_cache[cur_kv_off + ki] = v_b[kb_off + ki]
+                    ki = ki + 1u64
+                }
+                t2 = t2 + 1u64
+            }
+
+            let t3: u64 = 0u64
+            while t3 < B {
+                let pos: u64 = start_pos + off + t3
+                let seq_len: u64 = pos + 1u64
+                let qb_base: u64 = t3 * dim
+                let h: u64 = 0u64
+                while h < n_heads {
+                    let q_off: u64 = qb_base + h * head_dim
+                    let kv_h: u64 = h / kv_mul
+                    let kv_h_off: u64 = kv_h * head_dim
+                    let s: u64 = 0u64
+                    while s < seq_len {
+                        let k_off: u64 = layer_kv_base + s * kv_dim + kv_h_off
+                        st.att[s] = inluce.backend.dot_f32_simd(q_b.view_of(), q_off, kv.k_cache.view_of(), k_off, head_dim) * inv_sqrt_hd
+                        s = s + 1u64
+                    }
+                    inluce.backend.softmax_inplace(mut st.att.slice_mut(0u64, seq_len), seq_len)
+                    let z: u64 = 0u64
+                    while z < head_dim {
+                        xb_b[q_off + z] = 0.0f32
+                        z = z + 1u64
+                    }
+                    let s2: u64 = 0u64
+                    while s2 < seq_len {
+                        let a: f32 = st.att[s2]
+                        let v_off: u64 = layer_kv_base + s2 * kv_dim + kv_h_off
+                        inluce.backend.axpy_f32_simd(mut xb_b.slice_mut(0u64, B * dim), q_off, kv.v_cache.view_of(), v_off, a, head_dim)
+                        s2 = s2 + 1u64
+                    }
+                    h = h + 1u64
+                }
+                inluce.backend.quantize_q8_0(xb_b.view_of(), qb_base, mut xs_b.slice_mut(0u64, B * n_dim_blocks), mut xsum_b.slice_mut(0u64, B * n_dim_blocks), t3 * n_dim_blocks, mut xq_b.slice_mut(0u64, B * dim), qb_base, dim)
+                t3 = t3 + 1u64
+            }
+
+            inluce.backend.matvec_batch(data, lut, lw.wo, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut q_rm.slice_mut(0u64, dim * B))
+            let r_wo: u64 = 0u64
+            while r_wo < dim {
+                let rb: u64 = r_wo * B
+                let tt: u64 = 0u64
+                while tt < B {
+                    x_b[tt * dim + r_wo] = x_b[tt * dim + r_wo] + q_rm[rb + tt]
+                    tt = tt + 1u64
+                }
+                r_wo = r_wo + 1u64
+            }
+
+            let t4: u64 = 0u64
+            while t4 < B {
+                inluce.backend.rmsnorm(mut xb_b.slice_mut(0u64, B * dim), t4 * dim, x_b.view_of(), t4 * dim, data, lut, lw.ffn_norm, dim, m.rms_eps)
+                inluce.backend.quantize_q8_0(xb_b.view_of(), t4 * dim, mut xs_b.slice_mut(0u64, B * n_dim_blocks), mut xsum_b.slice_mut(0u64, B * n_dim_blocks), t4 * n_dim_blocks, mut xq_b.slice_mut(0u64, B * dim), t4 * dim, dim)
+                t4 = t4 + 1u64
+            }
+            inluce.backend.matvec_batch(data, lut, lw.w_gate, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut hb_rm.slice_mut(0u64, hidden_dim * B))
+            inluce.backend.matvec_batch(data, lut, lw.w_up, xb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut hb2_rm.slice_mut(0u64, hidden_dim * B))
+            inluce.backend.swiglu_mul(mut hb_rm.slice_mut(0u64, hidden_dim * B), hb2_rm.view_of(), hidden_dim * B)
+
+            transpose_rm_to_tm(hb_rm.view_of(), mut hb_b.slice_mut(0u64, B * hidden_dim), hidden_dim, B)
+            let t5: u64 = 0u64
+            while t5 < B {
+                inluce.backend.quantize_q8_0(hb_b.view_of(), t5 * hidden_dim, mut xs_b.slice_mut(0u64, B * n_hid_blocks), mut xsum_b.slice_mut(0u64, B * n_hid_blocks), t5 * n_hid_blocks, mut xq_b.slice_mut(0u64, B * hidden_dim), t5 * hidden_dim, hidden_dim)
+                t5 = t5 + 1u64
+            }
+
+            inluce.backend.matvec_batch(data, lut, lw.w_down, hb_b.view_of(), xs_b.view_of(), xsum_b.view_of(), xq_b.view_of(), B, mut q_rm.slice_mut(0u64, dim * B))
+            let r_dn: u64 = 0u64
+            while r_dn < dim {
+                let rb: u64 = r_dn * B
+                let tt: u64 = 0u64
+                while tt < B {
+                    x_b[tt * dim + r_dn] = x_b[tt * dim + r_dn] + q_rm[rb + tt]
+                    tt = tt + 1u64
+                }
+                r_dn = r_dn + 1u64
+            }
+
+            l = l + 1u64
+        }
+
+        if off + B == n_toks && compute_last_logits {
+            let last_off: u64 = (B - 1u64) * dim
+            let di: u64 = 0u64
+            while di < dim {
+                st.x[di] = x_b[last_off + di]
+                di = di + 1u64
+            }
+            inluce.backend.rmsnorm(mut st.xb.slice_mut(0u64, dim), 0u64, st.x.view_of(), 0u64, data, lut, m.output_norm, dim, m.rms_eps)
+            inluce.backend.quantize_q8_0(st.xb.view_of(), 0u64, mut st.x_scales.slice_mut(0u64, n_dim_blocks), mut st.x_sums.slice_mut(0u64, n_dim_blocks), 0u64, mut st.x_qs.slice_mut(0u64, dim), 0u64, dim)
+            inluce.backend.matvec(data, lut, m.output, st.xb.view_of(), st.x_scales.view_of(), st.x_sums.view_of(), st.x_qs.view_of(), mut st.logits.slice_mut(0u64, m.vocab_size))
+        }
+
+        off = off + B
+    }
+    kv.len = start_pos + n_toks
+}
+
+// ---------- Full Sampler (temp, top-k, top-p, repeat-penalty, seed) ----------
+
+@derive(Copy)
+priv struct ProbIdx {
+    prob: f32,
+    idx: u32
+}
+
+pub fn sample_token(mut logits: [f32], cfg: SamplerConfig, recent: [u32], mut rng_state: u64) -> u32 {
+    let n: u64 = logits.len()
+
+    if cfg.repeat_penalty > 1.0001f32 && recent.len() > 0u64 {
+        let ri: u64 = 0u64
+        while ri < recent.len() {
+            let tid: u64 = recent[ri].to_u64()
+            if tid < n {
+                let lv: f32 = logits[tid]
+                logits[tid] = if lv > 0.0f32 { lv / cfg.repeat_penalty } else { lv * cfg.repeat_penalty }
+            }
+            ri = ri + 1u64
+        }
+    }
+
+    if cfg.temp <= 0.0001f32 {
+        let best_i: u64 = 0u64
+        let best_v: f32 = logits[0u64]
+        let i: u64 = 1u64
+        while i < n {
+            if logits[i] > best_v {
+                best_v = logits[i]
+                best_i = i
+            }
+            i = i + 1u64
+        }
+        return best_i.to_u32()
+    }
+
+    let k_lim: u64 = if cfg.top_k > 0u64 && cfg.top_k < n { cfg.top_k } else if n > 64u64 { 64u64 } else { n }
+    let cands: Vec<ProbIdx> = Vec.with_capacity(k_lim)
+    let min_val: f32 = -1000000000.0f32
+    let min_pos: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let v: f32 = logits[i]
+        if cands.len() < k_lim {
+            cands.push(ProbIdx { prob: v, idx: i.to_u32() })
+            if cands.len() == k_lim {
+                min_val = cands[0u64].prob
+                min_pos = 0u64
+                let m: u64 = 1u64
+                while m < k_lim {
+                    if cands[m].prob < min_val {
+                        min_val = cands[m].prob
+                        min_pos = m
+                    }
+                    m = m + 1u64
+                }
+            }
+        } else if v > min_val {
+            cands[min_pos] = ProbIdx { prob: v, idx: i.to_u32() }
+            min_val = cands[0u64].prob
+            min_pos = 0u64
+            let m: u64 = 1u64
+            while m < k_lim {
+                if cands[m].prob < min_val {
+                    min_val = cands[m].prob
+                    min_pos = m
+                }
+                m = m + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+
+    let a: u64 = 0u64
+    while a < cands.len() {
+        let b: u64 = a + 1u64
+        while b < cands.len() {
+            if cands[b].prob > cands[a].prob {
+                let tmp: ProbIdx = cands[a]
+                cands[a] = cands[b]
+                cands[b] = tmp
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+
+    let max_v: f32 = cands[0u64].prob
+    let sum: f32 = 0.0f32
+    let j: u64 = 0u64
+    while j < cands.len() {
+        let p: f32 = std.f32.exp((cands[j].prob - max_v) / cfg.temp)
+        cands[j] = ProbIdx { prob: p, idx: cands[j].idx }
+        sum = sum + p
+        j = j + 1u64
+    }
+
+    let cutoff: u64 = cands.len()
+    let cum: f32 = 0.0f32
+    let p_thresh: f32 = cfg.top_p * sum
+    if cfg.top_p > 0.0f32 && cfg.top_p < 1.0f32 {
+        let c: u64 = 0u64
+        while c < cands.len() {
+            cum = cum + cands[c].prob
+            if cum >= p_thresh {
+                cutoff = c + 1u64
+                break
+            }
+            c = c + 1u64
+        }
+    } else {
+        cum = sum
+    }
+
+    rng_state = xorshift64(rng_state)
+    let r: f32 = ((rng_state >> 11u64).to_f64() / 9007199254740992.0f64).to_f32() * cum
+    let cdf: f32 = 0.0f32
+    let k: u64 = 0u64
+    while k < cutoff {
+        cdf = cdf + cands[k].prob
+        if cdf >= r { return cands[k].idx }
+        k = k + 1u64
+    }
+    cands[cutoff - 1u64].idx
+}
+
+@overflow(wrap)
+priv fn xorshift64(x: u64) -> u64 {
+    let s: u64 = if x == 0u64 { 88172645463325252u64 } else { x }
+    s = s ^ (s >> 12u64)
+    s = s ^ (s << 25u64)
+    s = s ^ (s >> 27u64)
+    s * 2685821657736338717u64
+}
+
+// ---------- Disk Prefix Cache (--cache-dir) ----------
+
+@overflow(wrap)
+pub fn hash_prefix_key(model_name: str, tokens: [u32]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let raw: [u8] = model_name
+    let i: u64 = 0u64
+    while i < raw.len() {
+        h = (h ^ raw[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < tokens.len() {
+        h = (h ^ tokens[j].to_u64()) * 1099511628211u64
+        j = j + 1u64
+    }
+    h
+}
+
+pub fn save_prefix_cache(
+    cache_path: str,
+    kv: KvCache,
+    logits: [f32],
+    prefix_len: u64
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let elems_per_layer: u64 = prefix_len * kv.kv_dim
+    let total_bytes: u64 = 40u64 + (kv.n_layers * elems_per_layer * 2u64 + logits.len()) * 4u64
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total_bytes)
+    buf.push_str("INLUCEKV")
+    buf.push_u64_le(kv.n_layers)
+    buf.push_u64_le(kv.kv_dim)
+    buf.push_u64_le(prefix_len)
+    buf.push_u64_le(logits.len())
+
+    let l: u64 = 0u64
+    while l < kv.n_layers {
+        let base: u64 = l * kv.max_seq * kv.kv_dim
+        let i: u64 = 0u64
+        while i < elems_per_layer {
+            buf.push_u32_le(std.f32.to_bits(kv.k_cache[base + i]))
+            i = i + 1u64
+        }
+        let j: u64 = 0u64
+        while j < elems_per_layer {
+            buf.push_u32_le(std.f32.to_bits(kv.v_cache[base + j]))
+            j = j + 1u64
+        }
+        l = l + 1u64
+    }
+
+    let vi: u64 = 0u64
+    while vi < logits.len() {
+        buf.push_u32_le(std.f32.to_bits(logits[vi]))
+        vi = vi + 1u64
+    }
+
+    std.sys.Fs.write(cache_path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+pub fn load_prefix_cache(
+    cache_path: str,
+    mut kv: KvCache,
+    mut logits: [f32],
+    expected_prefix_len: u64
+) -> bool needs { std.sys.Fs } {
+    let exists_res = try std.sys.Fs.exists(cache_path)
+    match exists_res {
+        .Ok(ex) => { if !ex { return false } },
+        .Err(_) => { return false }
+    }
+    let read_res = try std.sys.Fs.read(cache_path)
+    let raw: Vec<u8> = match read_res {
+        .Ok(v) => v,
+        .Err(_) => { return false }
+    }
+    let data: [u8] = raw.view_of()
+    if data.len() < 40u64 { return false }
+    if data[0u64] != 73u8 || data[1u64] != 78u8 || data[2u64] != 76u8 || data[3u64] != 85u8 { return false }
+    let n_layers: u64 = inluce.gguf.read_u64_le(data, 8u64)
+    let kv_dim: u64 = inluce.gguf.read_u64_le(data, 16u64)
+    let prefix_len: u64 = inluce.gguf.read_u64_le(data, 24u64)
+    let vocab_size: u64 = inluce.gguf.read_u64_le(data, 32u64)
+    if n_layers != kv.n_layers || kv_dim != kv.kv_dim || prefix_len != expected_prefix_len || vocab_size != logits.len() {
+        return false
+    }
+    let elems_per_layer: u64 = prefix_len * kv_dim
+    let expected_bytes: u64 = 40u64 + (n_layers * elems_per_layer * 2u64 + vocab_size) * 4u64
+    if data.len() < expected_bytes { return false }
+
+    let off: u64 = 40u64
+    let l: u64 = 0u64
+    while l < n_layers {
+        let base: u64 = l * kv.max_seq * kv_dim
+        let i: u64 = 0u64
+        while i < elems_per_layer {
+            kv.k_cache[base + i] = inluce.gguf.read_f32_le(data, off)
+            off = off + 4u64
+            i = i + 1u64
+        }
+        let j: u64 = 0u64
+        while j < elems_per_layer {
+            kv.v_cache[base + j] = inluce.gguf.read_f32_le(data, off)
+            off = off + 4u64
+            j = j + 1u64
+        }
+        l = l + 1u64
+    }
+
+    let vi: u64 = 0u64
+    while vi < vocab_size {
+        logits[vi] = inluce.gguf.read_f32_le(data, off)
+        off = off + 4u64
+        vi = vi + 1u64
+    }
+    kv.len = prefix_len
+    true
+}

@@ -1,0 +1,851 @@
+namespace inluce;
+
+// Inluce - Offline Native GGUF LLM Inference Engine
+// "Intelligence, on your machine. Built with Luce. Made by Soridia."
+// Zero network dependencies (needs only Stdio, Env, Fs + dynamic GPU loader dlopen).
+
+priv fn write_str(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(s)
+}
+
+priv fn write_bytes(b: [u8]) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(b)
+}
+
+priv fn format_f64_2(v: f64) -> str {
+    let scaled: i64 = (v * 100.0f64 + 0.5f64).to_i64()
+    let whole: i64 = scaled / 100i64
+    let frac: i64 = scaled % 100i64
+    let frac_abs: i64 = if frac < 0i64 { -frac } else { frac }
+    if frac_abs < 10i64 {
+        "${whole}.0${frac_abs}"
+    } else {
+        "${whole}.${frac_abs}"
+    }
+}
+
+priv fn read_peak_rss_mb() -> str needs { std.sys.Fs } {
+    let st_res: Option<str> = try std.sys.Fs.read_text("/proc/self/status")
+    match st_res {
+        .Some(txt) => {
+            let lines: Vec<str> = txt.lines()
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let line: str = lines[i].clone()
+                if line.starts_with("VmHWM:") {
+                    let trimmed: str = line[6u64..line.len()].trim()
+                    let parts: Vec<str> = trimmed.split(" ")
+                    if parts.len() > 0u64 {
+                        let kb_res: Option<u64> = try std.num.parse_u64(parts[0u64])
+                        match kb_res {
+                            .Some(kb) => {
+                                let mb: f64 = kb.to_f64() / 1024.0f64
+                                return "${format_f64_2(mb)} MB"
+                            },
+                            .None => ()
+                        }
+                    }
+                }
+                i = i + 1u64
+            }
+            "n/a"
+        },
+        .None => "n/a"
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    write_str("Inluce - Intelligence, on your machine. Built with Luce. Made by Soridia.\n\n")
+    write_str("Usage:\n")
+    write_str("  inluce info <model.gguf> [--device auto|cpu|cuda|vulkan]\n")
+    write_str("  inluce run <model.gguf> --prompt \"...\" [options]\n")
+    write_str("  inluce chat <model.gguf> [options]\n")
+    write_str("  inluce agents <model.gguf> --prefix \"...\" --suffixes \"q1|q2|q3|q4\" [options]\n")
+    write_str("  inluce bench <model.gguf> [--prompt \"...\"] [--cache-dir DIR] [options]\n\n")
+    write_str("Options:\n")
+    write_str("  --prompt, -p TEXT        Input prompt text\n")
+    write_str("  --system TEXT            System prompt (for --chat or chat mode)\n")
+    write_str("  --chat                   Wrap prompt with auto-detected GGUF chat template\n")
+    write_str("  --max-tokens, -n N       Optional max tokens to generate (default: unlimited until EOS/ctx)\n")
+    write_str("  --temp FLOAT             Sampling temperature (default: 0.0 greedy)\n")
+    write_str("  --top-k N                Top-K sampling cutoff (default: 40)\n")
+    write_str("  --top-p FLOAT            Top-P nucleus sampling threshold (default: 0.9)\n")
+    write_str("  --repeat-penalty FLOAT   Repetition penalty > 1.0 (default: 1.0)\n")
+    write_str("  --seed N                 RNG seed for sampling (default: 42)\n")
+    write_str("  --ctx, --max-ctx N       KV cache context size (default: 1024)\n")
+    write_str("  --threads N              Worker thread hint (or set LUCE_THREADS)\n")
+    write_str("  --device MODE            Compute device: auto | cpu | cuda | vulkan (default: auto)\n")
+    write_str("  --cache-dir DIR          Directory for persistent disk prefix KV cache\n")
+}
+
+priv struct CliOpts {
+    prompt: str,
+    system: str,
+    prefix: str,
+    suffixes_raw: str,
+    cache_dir: str,
+    device: str,
+    max_tokens: u64,
+    ctx_len: u64,
+    threads: u64,
+    use_chat: bool,
+    sampler: inluce.model.SamplerConfig
+}
+
+priv fn parse_opts(args: Vec<str>, start_idx: u64) -> CliOpts {
+    let prompt: str = ""
+    let system: str = "You are a helpful, concise assistant."
+    let prefix: str = ""
+    let suffixes_raw: str = ""
+    let cache_dir: str = ""
+    let device: str = "auto"
+    let max_tokens: u64 = 0u64
+    let ctx_len: u64 = 1024u64
+    let threads: u64 = 0u64
+    let use_chat: bool = false
+    let temp: f32 = 0.0f32
+    let top_k: u64 = 40u64
+    let top_p: f32 = 0.9f32
+    let repeat_penalty: f32 = 1.0f32
+    let seed: u64 = 42u64
+
+    let i: u64 = start_idx
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if (a == "--prompt" || a == "-p") && i + 1u64 < args.len() {
+            prompt = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--system" && i + 1u64 < args.len() {
+            system = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--prefix" && i + 1u64 < args.len() {
+            prefix = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--suffixes" && i + 1u64 < args.len() {
+            suffixes_raw = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if (a == "--max-tokens" || a == "-n") && i + 1u64 < args.len() {
+            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match r { .Some(v) => { max_tokens = v }, .None => () }
+            i = i + 2u64
+        } else if a == "--temp" && i + 1u64 < args.len() {
+            let r = try std.num.parse_f64(args[i + 1u64])
+            match r { .Ok(v) => { temp = v.to_f32() }, .Err(_) => () }
+            i = i + 2u64
+        } else if a == "--top-k" && i + 1u64 < args.len() {
+            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match r { .Some(v) => { top_k = v }, .None => () }
+            i = i + 2u64
+        } else if a == "--top-p" && i + 1u64 < args.len() {
+            let r = try std.num.parse_f64(args[i + 1u64])
+            match r { .Ok(v) => { top_p = v.to_f32() }, .Err(_) => () }
+            i = i + 2u64
+        } else if a == "--repeat-penalty" && i + 1u64 < args.len() {
+            let r = try std.num.parse_f64(args[i + 1u64])
+            match r { .Ok(v) => { repeat_penalty = v.to_f32() }, .Err(_) => () }
+            i = i + 2u64
+        } else if a == "--seed" && i + 1u64 < args.len() {
+            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match r { .Some(v) => { seed = v }, .None => () }
+            i = i + 2u64
+        } else if (a == "--ctx" || a == "--max-ctx") && i + 1u64 < args.len() {
+            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match r { .Some(v) => { ctx_len = v }, .None => () }
+            i = i + 2u64
+        } else if a == "--threads" && i + 1u64 < args.len() {
+            let r: Option<u64> = try std.num.parse_u64(args[i + 1u64])
+            match r { .Some(v) => { threads = v }, .None => () }
+            i = i + 2u64
+        } else if a == "--device" && i + 1u64 < args.len() {
+            device = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--cache-dir" && i + 1u64 < args.len() {
+            cache_dir = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--chat" {
+            use_chat = true
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+
+    CliOpts {
+        prompt: move prompt,
+        system: move system,
+        prefix: move prefix,
+        suffixes_raw: move suffixes_raw,
+        cache_dir: move cache_dir,
+        device: move device,
+        max_tokens: max_tokens,
+        ctx_len: ctx_len,
+        threads: threads,
+        use_chat: use_chat,
+        sampler: inluce.model.SamplerConfig {
+            temp: temp,
+            top_k: top_k,
+            top_p: top_p,
+            repeat_penalty: repeat_penalty,
+            seed: seed
+        }
+    }
+}
+
+priv fn cmd_info(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, inluce.gpu_cuda.DynLib } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 1u8
+    }
+    let model_path: str = args[1u64].clone()
+    let opts = parse_opts(args, 2u64)
+
+    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be: inluce.backend.BackendState = match be_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            return 1u8
+        }
+    }
+
+    let t0: u64 = std.perf.now_ns()
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))
+    let rmap: std.ReadMap = match map_res {
+        .Ok(m) => m,
+        .Err(_) => {
+            write_str("error: failed to mmap model file: ${model_path}\n")
+            return 1u8
+        }
+    }
+    let data: [u8] = rmap.view_of()
+    let parse_res = try inluce.gguf.parse(data)
+    let hdr: inluce.gguf.GgufHeader = match parse_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            write_str("error: GGUF parse failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    let load_ms: f64 = (t1 - t0).to_f64() / 1000000.0f64
+
+    let file_mb: f64 = data.len().to_f64() / 1048576.0f64
+    let head_dim: u64 = hdr.dim / hdr.n_heads
+    let kv_dim: u64 = hdr.n_kv_heads * head_dim
+    let kv_bytes_1k: u64 = hdr.n_layers * opts.ctx_len * kv_dim * 2u64 * 4u64
+    let est_ram_mb: f64 = file_mb + kv_bytes_1k.to_f64() / 1048576.0f64 + 16.0f64
+    let cf = inluce.tokenizer.detect_chat_format(hdr)
+    let qmix: str = inluce.gguf.quant_mix_summary(hdr)
+
+    write_str("Inluce - Model Info\n")
+    write_str("  File:          ${model_path} (${format_f64_2(file_mb)} MB)\n")
+    write_str("  GGUF version:  v${hdr.version} (${hdr.n_tensors} tensors, ${hdr.n_kv} metadata keys)\n")
+    write_str("  Model name:    ${hdr.model_name}\n")
+    write_str("  Architecture:  ${hdr.arch}\n")
+    write_str("  Quant mix:     ${qmix}\n")
+    write_str("  Layers:        ${hdr.n_layers}\n")
+    write_str("  Embedding dim: ${hdr.dim} (FFN: ${hdr.hidden_dim})\n")
+    write_str("  Heads:         ${hdr.n_heads} Q / ${hdr.n_kv_heads} KV (head_dim=${head_dim})\n")
+    write_str("  Vocab size:    ${hdr.vocab_size} (tokenizer=${hdr.tok_model}, merges=${hdr.merges.len()})\n")
+    write_str("  Chat template: ${inluce.tokenizer.chat_format_name(cf)}\n")
+    write_str("  Context len:   ${hdr.context_length} (runtime --ctx ${opts.ctx_len})\n")
+    write_str("  RoPE base:     ${hdr.rope_freq_base} (scale=${hdr.rope_scale})\n")
+    write_str("  Est. RAM:      ~${format_f64_2(est_ram_mb)} MB (weights + ${opts.ctx_len}-tok KV cache)\n")
+    write_str("  Device:        ${be.device_desc}\n")
+    write_str("  Header load:   ${format_f64_2(load_ms)} ms\n")
+
+    let _ = try std.ReadMap.close(move rmap)
+    0u8
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, inluce.gpu_cuda.DynLib } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 1u8
+    }
+    let model_path: str = args[1u64].clone()
+    let opts = parse_opts(args, 2u64)
+    let prompt: str = if opts.prompt.len() > 0u64 { opts.prompt.clone() } else { "Hello" }
+
+    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be: inluce.backend.BackendState = match be_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            return 1u8
+        }
+    }
+
+    let t_load0: u64 = std.perf.now_ns()
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))
+    let rmap: std.ReadMap = match map_res {
+        .Ok(m) => m,
+        .Err(_) => {
+            write_str("error: failed to mmap model file: ${model_path}\n")
+            return 1u8
+        }
+    }
+    let data: [u8] = rmap.view_of()
+    let parse_res = try inluce.gguf.parse(data)
+    let hdr: inluce.gguf.GgufHeader = match parse_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            write_str("error: GGUF parse failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let tok = inluce.tokenizer.build(hdr)
+    let mod_res = try inluce.model.load_model(hdr)
+    let model: inluce.model.Model = match mod_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_str("error: model load failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let t_load1: u64 = std.perf.now_ns()
+    let load_ms: f64 = (t_load1 - t_load0).to_f64() / 1000000.0f64
+
+    let full_prompt: str = if opts.use_chat {
+        let sys_p: str = inluce.tokenizer.format_system_prefix(tok.chat_format, opts.system)
+        let usr_p: str = inluce.tokenizer.format_user_turn(tok.chat_format, prompt)
+        "${sys_p}${usr_p}"
+    } else {
+        prompt.clone()
+    }
+
+    let prompt_tokens: Vec<u32> = inluce.tokenizer.encode(tok, full_prompt)
+    if prompt_tokens.len() == 0u64 {
+        write_str("error: prompt encoded to 0 tokens\n")
+        let _ = try std.ReadMap.close(move rmap)
+        return 1u8
+    }
+
+    let ctx_len: u64 = if opts.ctx_len > prompt_tokens.len() + 16u64 { opts.ctx_len } else { prompt_tokens.len() + 256u64 }
+    let max_gen: u64 = if opts.max_tokens > 0u64 { opts.max_tokens } else { ctx_len - prompt_tokens.len() }
+
+    let kv = inluce.model.new_kv_cache(model, ctx_len)
+    let state = inluce.model.new_run_state(model, ctx_len)
+
+    let cache_hit: bool = false
+    let cache_file: str = ""
+    if opts.cache_dir.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(opts.cache_dir)
+        let key_h: u64 = inluce.model.hash_prefix_key(model.model_name, prompt_tokens.view_of())
+        cache_file = "${opts.cache_dir}/prefix_${key_h}.inluce-kv"
+    }
+
+    let t_prefill0: u64 = std.perf.now_ns()
+    if cache_file.len() > 0u64 {
+        cache_hit = inluce.model.load_prefix_cache(cache_file, mut kv, mut state.logits.slice_mut(0u64, model.vocab_size), prompt_tokens.len())
+    }
+    if !cache_hit {
+        inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, prompt_tokens.view_of(), 0u64, true)
+        if cache_file.len() > 0u64 {
+            let _ = try inluce.model.save_prefix_cache(cache_file, kv, state.logits.view_of(), prompt_tokens.len())
+        }
+    }
+    let t_prefill1: u64 = std.perf.now_ns()
+
+    let rng: u64 = opts.sampler.seed
+    let recent: Vec<u32> = Vec.new()
+    let next_tok: u32 = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+    let gen_count: u64 = 0u64
+    let pos: u64 = prompt_tokens.len()
+
+    let t_dec0: u64 = std.perf.now_ns()
+    while gen_count < max_gen && pos < ctx_len {
+        if inluce.tokenizer.is_eos_or_stop(tok, next_tok) {
+            break
+        }
+        let piece_bytes: Vec<u8> = inluce.tokenizer.decode_token_bytes(tok, next_tok)
+        write_bytes(piece_bytes.view_of())
+        recent.push(next_tok)
+        gen_count = gen_count + 1u64
+        if gen_count >= max_gen || pos >= ctx_len { break }
+        inluce.model.forward_token(data, be.f16_lut.view_of(), model, mut state, mut kv, next_tok, pos, true)
+        pos = pos + 1u64
+        next_tok = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+    }
+    let t_dec1: u64 = std.perf.now_ns()
+
+    let prefill_ms: f64 = (t_prefill1 - t_prefill0).to_f64() / 1000000.0f64
+    let prefill_tps: f64 = if prefill_ms > 0.0f64 { prompt_tokens.len().to_f64() / (prefill_ms / 1000.0f64) } else { 0.0f64 }
+    let dec_ms: f64 = (t_dec1 - t_dec0).to_f64() / 1000000.0f64
+    let dec_tps: f64 = if dec_ms > 0.0f64 { gen_count.to_f64() / (dec_ms / 1000.0f64) } else { 0.0f64 }
+    let rss: str = read_peak_rss_mb()
+    let cache_tag: str = if cache_file.len() == 0u64 { "off" } else if cache_hit { "HIT (disk)" } else { "MISS (saved)" }
+
+    write_str("\n\n--- Inluce Stats ---\n")
+    write_str("  Device:        ${be.device_desc}\n")
+    write_str("  Load time:     ${format_f64_2(load_ms)} ms\n")
+    write_str("  Prefill:       ${prompt_tokens.len()} tok in ${format_f64_2(prefill_ms)} ms (${format_f64_2(prefill_tps)} tok/s) [cache: ${cache_tag}]\n")
+    write_str("  Decode:        ${gen_count} tok in ${format_f64_2(dec_ms)} ms (${format_f64_2(dec_tps)} tok/s)\n")
+    write_str("  Peak RSS:      ${rss}\n")
+
+    let _ = try std.ReadMap.close(move rmap)
+    0u8
+}
+
+// Interactive multi-turn chat loop with KV cache reuse across turns!
+priv fn cmd_chat(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, inluce.gpu_cuda.DynLib } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 1u8
+    }
+    let model_path: str = args[1u64].clone()
+    let opts = parse_opts(args, 2u64)
+
+    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be: inluce.backend.BackendState = match be_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            return 1u8
+        }
+    }
+
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))
+    let rmap: std.ReadMap = match map_res {
+        .Ok(m) => m,
+        .Err(_) => {
+            write_str("error: failed to mmap model file: ${model_path}\n")
+            return 1u8
+        }
+    }
+    let data: [u8] = rmap.view_of()
+    let parse_res = try inluce.gguf.parse(data)
+    let hdr: inluce.gguf.GgufHeader = match parse_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            write_str("error: GGUF parse failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let tok = inluce.tokenizer.build(hdr)
+    let mod_res = try inluce.model.load_model(hdr)
+    let model: inluce.model.Model = match mod_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_str("error: model load failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+
+    let ctx_len: u64 = if opts.ctx_len >= 512u64 { opts.ctx_len } else { 1024u64 }
+    let kv = inluce.model.new_kv_cache(model, ctx_len)
+    let state = inluce.model.new_run_state(model, ctx_len)
+    let rng: u64 = opts.sampler.seed
+
+    // Prefill system prompt ONCE into KV cache
+    let sys_prefix: str = inluce.tokenizer.format_system_prefix(tok.chat_format, opts.system)
+    let sys_toks: Vec<u32> = inluce.tokenizer.encode(tok, sys_prefix)
+    if sys_toks.len() > 0u64 && sys_toks.len() < ctx_len {
+        inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, sys_toks.view_of(), 0u64, false)
+    }
+
+    write_str("Inluce Chat - ${model.model_name} (${model.arch}, ${inluce.tokenizer.chat_format_name(tok.chat_format)}, ctx=${ctx_len})\n")
+    write_str("Type a message and press Enter. Type /quit to exit.\n\n")
+
+    // Read stdin incrementally, processing each complete line as a turn
+    let pending: str = ""
+    let read_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let turn_num: u64 = 0u64
+
+    while true {
+        read_buf.clear()
+        let n_res = try std.sys.Stdio.read_in(mut read_buf)
+        let n_read: u64 = match n_res {
+            .Ok(v) => v,
+            .Err(_) => 0u64
+        }
+        if n_read > 0u64 {
+            let chunk_res = try std.text.from_utf8_slice(read_buf.view_of())
+            match chunk_res {
+                .Ok(s) => { pending = "${pending}${s}" },
+                .Err(_) => ()
+            }
+        }
+
+        while true {
+            let nl_res = try pending.find("\n")
+            let line_opt: Option<str> = match nl_res {
+                .Ok(idx) => {
+                    let ln: str = pending[0u64..idx].trim()
+                    pending = pending[idx + 1u64..pending.len()].clone()
+                    .Some(move ln)
+                },
+                .Err(_) => {
+                    if n_read == 0u64 && pending.trim().len() > 0u64 {
+                        let ln: str = pending.trim()
+                        pending = ""
+                        .Some(move ln)
+                    } else {
+                        .None
+                    }
+                }
+            }
+
+            let user_line: str = match line_opt {
+                .Some(s) => s,
+                .None => { break }
+            }
+
+            if user_line.len() == 0u64 { continue }
+            if user_line == "/quit" || user_line == "/exit" {
+                let _ = try std.ReadMap.close(move rmap)
+                return 0u8
+            }
+
+            turn_num = turn_num + 1u64
+            let turn_str: str = inluce.tokenizer.format_user_turn(tok.chat_format, user_line)
+            let turn_toks: Vec<u32> = inluce.tokenizer.encode(tok, turn_str)
+            if kv.len + turn_toks.len() + 8u64 >= ctx_len {
+                write_str("[context limit reached; starting fresh context]\n")
+                kv.len = 0u64
+                if sys_toks.len() > 0u64 {
+                    inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, sys_toks.view_of(), 0u64, false)
+                }
+            }
+
+            let kv_before: u64 = kv.len
+            inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, turn_toks.view_of(), kv.len, true)
+
+            write_str("You: ${user_line}\nInluce: ")
+            let recent: Vec<u32> = Vec.new()
+            let next_tok: u32 = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+            let max_gen: u64 = if opts.max_tokens > 0u64 { opts.max_tokens } else { ctx_len - kv.len }
+            let gen: u64 = 0u64
+            let pos: u64 = kv.len
+            let t0: u64 = std.perf.now_ns()
+            while gen < max_gen && pos < ctx_len {
+                if inluce.tokenizer.is_eos_or_stop(tok, next_tok) { break }
+                let pb: Vec<u8> = inluce.tokenizer.decode_token_bytes(tok, next_tok)
+                write_bytes(pb.view_of())
+                recent.push(next_tok)
+                gen = gen + 1u64
+                if gen >= max_gen || pos >= ctx_len { break }
+                inluce.model.forward_token(data, be.f16_lut.view_of(), model, mut state, mut kv, next_tok, pos, true)
+                pos = pos + 1u64
+                next_tok = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+            }
+            let t1: u64 = std.perf.now_ns()
+            let dt_s: f64 = (t1 - t0).to_f64() / 1000000000.0f64
+            let tps: f64 = if dt_s > 0.0f64 { gen.to_f64() / dt_s } else { 0.0f64 }
+
+            // Close assistant turn in KV cache so next turn reuses full history
+            let close_toks: Vec<u32> = inluce.tokenizer.encode(tok, inluce.tokenizer.format_turn_close(tok.chat_format))
+            if close_toks.len() > 0u64 && kv.len + close_toks.len() < ctx_len {
+                inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, close_toks.view_of(), kv.len, false)
+            }
+            write_str("\n  [turn ${turn_num} | reused ${kv_before} KV tok | +${gen} tok @ ${format_f64_2(tps)} tok/s | total KV: ${kv.len}]\n\n")
+        }
+
+        if n_read == 0u64 { break }
+    }
+
+    let _ = try std.ReadMap.close(move rmap)
+    0u8
+}
+
+priv fn cmd_agents(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, inluce.gpu_cuda.DynLib } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 1u8
+    }
+    let model_path: str = args[1u64].clone()
+    let opts = parse_opts(args, 2u64)
+
+    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be: inluce.backend.BackendState = match be_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            return 1u8
+        }
+    }
+
+    let suffixes_raw: str = if opts.suffixes_raw.len() > 0u64 {
+        opts.suffixes_raw.clone()
+    } else {
+        "What is a compiler?|What is Linux?|What is RAM?|What is an SSD?"
+    }
+    let suffixes: Vec<str> = suffixes_raw.split("|")
+    if suffixes.len() == 0u64 {
+        write_str("error: no suffixes provided\n")
+        return 1u8
+    }
+
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))
+    let rmap: std.ReadMap = match map_res {
+        .Ok(m) => m,
+        .Err(_) => {
+            write_str("error: failed to mmap model file\n")
+            return 1u8
+        }
+    }
+    let data: [u8] = rmap.view_of()
+    let parse_res = try inluce.gguf.parse(data)
+    let hdr: inluce.gguf.GgufHeader = match parse_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            write_str("error: GGUF parse failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let tok = inluce.tokenizer.build(hdr)
+    let mod_res = try inluce.model.load_model(hdr)
+    let model: inluce.model.Model = match mod_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_str("error: model load failed: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+
+    let prefix: str = if opts.prefix.len() > 0u64 {
+        opts.prefix.clone()
+    } else {
+        inluce.tokenizer.format_system_prefix(tok.chat_format, opts.system)
+    }
+
+    let prefix_tokens: Vec<u32> = inluce.tokenizer.encode(tok, prefix)
+    let max_ctx: u64 = if opts.ctx_len > prefix_tokens.len() + 128u64 { opts.ctx_len } else { prefix_tokens.len() + 256u64 }
+    let max_gen: u64 = if opts.max_tokens > 0u64 { opts.max_tokens } else { 48u64 }
+    let kv = inluce.model.new_kv_cache(model, max_ctx)
+    let state = inluce.model.new_run_state(model, max_ctx)
+
+    write_str("Inluce Multi-Agent Shared-Prefix Benchmark (${suffixes.len()} agents, shared prefix = ${prefix_tokens.len()} tokens)\n\n")
+
+    // 1. Cold baseline: prefill prefix + each suffix independently
+    let t_cold0: u64 = std.perf.now_ns()
+    let ai: u64 = 0u64
+    while ai < suffixes.len() {
+        let s_text: str = inluce.tokenizer.format_user_turn(tok.chat_format, suffixes[ai])
+        let s_toks: Vec<u32> = inluce.tokenizer.encode(tok, s_text)
+        inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, prefix_tokens.view_of(), 0u64, false)
+        inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, s_toks.view_of(), prefix_tokens.len(), true)
+        ai = ai + 1u64
+    }
+    let t_cold1: u64 = std.perf.now_ns()
+    let cold_prefill_ms: f64 = (t_cold1 - t_cold0).to_f64() / 1000000.0f64
+
+    // 2. Shared-prefix mode: prefill prefix ONCE, branch all N agents via KV rewind
+    let t_shared0: u64 = std.perf.now_ns()
+    inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, prefix_tokens.view_of(), 0u64, false)
+    let t_prefix_done: u64 = std.perf.now_ns()
+
+    let shared_suffix_ns: u64 = 0u64
+    let total_gen_toks: u64 = 0u64
+    let total_gen_ns: u64 = 0u64
+
+    let bi: u64 = 0u64
+    while bi < suffixes.len() {
+        kv.len = prefix_tokens.len()
+        let s_text: str = inluce.tokenizer.format_user_turn(tok.chat_format, suffixes[bi])
+        let s_toks: Vec<u32> = inluce.tokenizer.encode(tok, s_text)
+
+        let ts0: u64 = std.perf.now_ns()
+        inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, s_toks.view_of(), prefix_tokens.len(), true)
+        let ts1: u64 = std.perf.now_ns()
+        shared_suffix_ns = shared_suffix_ns + (ts1 - ts0)
+
+        write_str("[Agent ${bi + 1u64}] Q: ${suffixes[bi]}\n  A: ")
+        let rng: u64 = opts.sampler.seed + bi
+        let recent: Vec<u32> = Vec.new()
+        let next_tok: u32 = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+        let g: u64 = 0u64
+        let pos: u64 = prefix_tokens.len() + s_toks.len()
+        let tg0: u64 = std.perf.now_ns()
+        while g < max_gen && pos < max_ctx {
+            if inluce.tokenizer.is_eos_or_stop(tok, next_tok) { break }
+            let pb: Vec<u8> = inluce.tokenizer.decode_token_bytes(tok, next_tok)
+            write_bytes(pb.view_of())
+            recent.push(next_tok)
+            g = g + 1u64
+            if g >= max_gen || pos >= max_ctx { break }
+            inluce.model.forward_token(data, be.f16_lut.view_of(), model, mut state, mut kv, next_tok, pos, true)
+            pos = pos + 1u64
+            next_tok = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+        }
+        let tg1: u64 = std.perf.now_ns()
+        total_gen_toks = total_gen_toks + g
+        total_gen_ns = total_gen_ns + (tg1 - tg0)
+        write_str("\n")
+        bi = bi + 1u64
+    }
+
+    let shared_prefill_ms: f64 = ((t_prefix_done - t_shared0) + shared_suffix_ns).to_f64() / 1000000.0f64
+    let speedup: f64 = if shared_prefill_ms > 0.0f64 { cold_prefill_ms / shared_prefill_ms } else { 1.0f64 }
+    let dec_tps: f64 = if total_gen_ns > 0u64 { total_gen_toks.to_f64() / (total_gen_ns.to_f64() / 1000000000.0f64) } else { 0.0f64 }
+    let rss: str = read_peak_rss_mb()
+
+    write_str("\n--- Multi-Agent Shared-Prefix Results ---\n")
+    write_str("  Agents:              ${suffixes.len()}\n")
+    write_str("  Shared prefix:       ${prefix_tokens.len()} tokens\n")
+    write_str("  Cold prefill (Nx):   ${format_f64_2(cold_prefill_ms)} ms\n")
+    write_str("  Shared prefill (1x): ${format_f64_2(shared_prefill_ms)} ms\n")
+    write_str("  Prefill speedup:     ${format_f64_2(speedup)}x\n")
+    write_str("  Combined decode:     ${total_gen_toks} tok (${format_f64_2(dec_tps)} tok/s)\n")
+    write_str("  Peak RSS:            ${rss}\n")
+
+    let _ = try std.ReadMap.close(move rmap)
+    0u8
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, inluce.gpu_cuda.DynLib } {
+    if args.len() < 2u64 {
+        print_usage()
+        return 1u8
+    }
+    let model_path: str = args[1u64].clone()
+    let opts = parse_opts(args, 2u64)
+
+    let be_res = try inluce.backend.init_backend(opts.device, opts.threads)
+    let be: inluce.backend.BackendState = match be_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            return 1u8
+        }
+    }
+
+    let n_gen: u64 = if opts.max_tokens > 0u64 { opts.max_tokens } else { 64u64 }
+
+    let t0: u64 = std.perf.now_ns()
+    let map_res = try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(model_path))
+    let rmap: std.ReadMap = match map_res {
+        .Ok(m) => m,
+        .Err(_) => {
+            write_str("error: failed to mmap model\n")
+            return 1u8
+        }
+    }
+    let data: [u8] = rmap.view_of()
+    let parse_res = try inluce.gguf.parse(data)
+    let hdr: inluce.gguf.GgufHeader = match parse_res {
+        .Ok(h) => h,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let tok = inluce.tokenizer.build(hdr)
+    let mod_res = try inluce.model.load_model(hdr)
+    let model: inluce.model.Model = match mod_res {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_str("error: ${e.msg}\n")
+            let _ = try std.ReadMap.close(move rmap)
+            return 1u8
+        }
+    }
+    let t1: u64 = std.perf.now_ns()
+    let load_ms: f64 = (t1 - t0).to_f64() / 1000000.0f64
+
+    let prompt: str = if opts.prompt.len() > 0u64 {
+        opts.prompt.clone()
+    } else {
+        let sp: str = inluce.tokenizer.format_system_prefix(tok.chat_format, "You are a helpful AI assistant.")
+        let up: str = inluce.tokenizer.format_user_turn(tok.chat_format, "Explain what a native compiler does in three clear sentences.")
+        "${sp}${up}"
+    }
+
+    let ptoks: Vec<u32> = inluce.tokenizer.encode(tok, prompt)
+    let ctx_len: u64 = ptoks.len() + n_gen + 16u64
+    let kv = inluce.model.new_kv_cache(model, ctx_len)
+    let state = inluce.model.new_run_state(model, ctx_len)
+
+    // Cold batched prefill
+    let tp0: u64 = std.perf.now_ns()
+    inluce.model.prefill_tokens(data, be.f16_lut.view_of(), model, mut state, mut kv, ptoks.view_of(), 0u64, true)
+    let tp1: u64 = std.perf.now_ns()
+    let p_ms: f64 = (tp1 - tp0).to_f64() / 1000000.0f64
+    let p_tps: f64 = ptoks.len().to_f64() / (p_ms / 1000.0f64)
+
+    // Optional disk cache round-trip benchmark if --cache-dir provided
+    let warm_line: str = ""
+    if opts.cache_dir.len() > 0u64 {
+        let _ = try std.sys.Fs.make_dir_all(opts.cache_dir)
+        let kh: u64 = inluce.model.hash_prefix_key(model.model_name, ptoks.view_of())
+        let cpath: str = "${opts.cache_dir}/bench_${kh}.inluce-kv"
+        let _ = try inluce.model.save_prefix_cache(cpath, kv, state.logits.view_of(), ptoks.len())
+        let tw0: u64 = std.perf.now_ns()
+        let hit: bool = inluce.model.load_prefix_cache(cpath, mut kv, mut state.logits.slice_mut(0u64, model.vocab_size), ptoks.len())
+        let tw1: u64 = std.perf.now_ns()
+        if hit {
+            let w_ms: f64 = (tw1 - tw0).to_f64() / 1000000.0f64
+            let w_tps: f64 = ptoks.len().to_f64() / (w_ms / 1000.0f64)
+            warm_line = "  Warm cache:  ${ptoks.len()} tok in ${format_f64_2(w_ms)} ms (${format_f64_2(w_tps)} tok/s)\n"
+        }
+    }
+
+    let rng: u64 = opts.sampler.seed
+    let recent: Vec<u32> = Vec.new()
+    let next_tok: u32 = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+    let pos: u64 = ptoks.len()
+    let g: u64 = 0u64
+    let td0: u64 = std.perf.now_ns()
+    while g < n_gen {
+        if inluce.tokenizer.is_eos_or_stop(tok, next_tok) { break }
+        recent.push(next_tok)
+        g = g + 1u64
+        if g >= n_gen { break }
+        inluce.model.forward_token(data, be.f16_lut.view_of(), model, mut state, mut kv, next_tok, pos, true)
+        pos = pos + 1u64
+        next_tok = inluce.model.sample_token(mut state.logits.slice_mut(0u64, model.vocab_size), opts.sampler, recent.view_of(), mut rng)
+    }
+    let td1: u64 = std.perf.now_ns()
+
+    let d_ms: f64 = (td1 - td0).to_f64() / 1000000.0f64
+    let d_tps: f64 = if d_ms > 0.0f64 { g.to_f64() / (d_ms / 1000.0f64) } else { 0.0f64 }
+    let rss: str = read_peak_rss_mb()
+
+    write_str("Inluce Benchmark\n")
+    write_str("  Model:       ${model.model_name} (${model.arch})\n")
+    write_str("  Device:      ${be.device_desc}\n")
+    write_str("  Load:        ${format_f64_2(load_ms)} ms\n")
+    write_str("  Prefill:     ${ptoks.len()} tok in ${format_f64_2(p_ms)} ms (${format_f64_2(p_tps)} tok/s)\n")
+    if warm_line.len() > 0u64 { write_str(warm_line) }
+    write_str("  Decode:      ${g} tok in ${format_f64_2(d_ms)} ms (${format_f64_2(d_tps)} tok/s)\n")
+    write_str("  Peak RSS:    ${rss}\n")
+
+    let _ = try std.ReadMap.close(move rmap)
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        print_usage()
+        return 0u8
+    }
+    let cmd: str = args[0u64].clone()
+    provide { inluce.gpu_cuda.DynLib } {
+        if cmd == "info" {
+            return cmd_info(args)
+        }
+        if cmd == "run" {
+            return provide { std.tasks.PoolTasks } { cmd_run(args) }
+        }
+        if cmd == "chat" {
+            return provide { std.tasks.PoolTasks } { cmd_chat(args) }
+        }
+        if cmd == "agents" {
+            return provide { std.tasks.PoolTasks } { cmd_agents(args) }
+        }
+        if cmd == "bench" {
+            return provide { std.tasks.PoolTasks } { cmd_bench(args) }
+        }
+    }
+    print_usage()
+    1u8
+}

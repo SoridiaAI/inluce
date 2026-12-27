@@ -1,0 +1,100 @@
+namespace inluce.gpu_cuda;
+
+// Dynamic CUDA Driver API runtime loader for Inluce (Soridia).
+// Uses dlopen("libcuda.so.1") at runtime so the binary has ZERO link-time GPU dependencies
+// and runs cleanly on CPU-only machines.
+
+pub extern service DynLib {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    fn dlsym(handle: u64, sym: std.ffi.CStr) -> u64 = "dlsym";
+    fn dlclose(handle: u64) -> i32 = "dlclose";
+}
+
+pub struct CudaProbe {
+    driver_found: bool,
+    ready: bool,
+    handle: u64,
+    fn_cu_init: u64,
+    fn_cu_device_get_count: u64,
+    fn_cu_device_get: u64,
+    fn_cu_device_get_name: u64,
+    fn_cu_device_total_mem: u64,
+    fn_cu_ctx_create: u64,
+    fn_cu_mem_alloc: u64,
+    fn_cu_memcpy_htod: u64,
+    fn_cu_memcpy_dtoh: u64,
+    fn_cu_module_load_data: u64,
+    fn_cu_module_get_function: u64,
+    fn_cu_launch_kernel: u64,
+    status_msg: str
+}
+
+// Probe for libcuda.so.1 and resolve all CUDA Driver API + PTX dispatch entry points.
+pub fn probe() -> CudaProbe needs { DynLib } {
+    let h: u64 = DynLib.dlopen(c"libcuda.so.1", 1i32)
+    if h == 0u64 {
+        return CudaProbe {
+            driver_found: false,
+            ready: false,
+            handle: 0u64,
+            fn_cu_init: 0u64,
+            fn_cu_device_get_count: 0u64,
+            fn_cu_device_get: 0u64,
+            fn_cu_device_get_name: 0u64,
+            fn_cu_device_total_mem: 0u64,
+            fn_cu_ctx_create: 0u64,
+            fn_cu_mem_alloc: 0u64,
+            fn_cu_memcpy_htod: 0u64,
+            fn_cu_memcpy_dtoh: 0u64,
+            fn_cu_module_load_data: 0u64,
+            fn_cu_module_get_function: 0u64,
+            fn_cu_launch_kernel: 0u64,
+            status_msg: "libcuda.so.1 not found (no NVIDIA CUDA driver on this machine)"
+        }
+    }
+
+    let f_init: u64 = DynLib.dlsym(h, c"cuInit")
+    let f_cnt: u64 = DynLib.dlsym(h, c"cuDeviceGetCount")
+    let f_dev: u64 = DynLib.dlsym(h, c"cuDeviceGet")
+    let f_name: u64 = DynLib.dlsym(h, c"cuDeviceGetName")
+    let f_mem: u64 = DynLib.dlsym(h, c"cuDeviceTotalMem_v2")
+    let f_ctx: u64 = DynLib.dlsym(h, c"cuCtxCreate_v2")
+    let f_alloc: u64 = DynLib.dlsym(h, c"cuMemAlloc_v2")
+    let f_htod: u64 = DynLib.dlsym(h, c"cuMemcpyHtoD_v2")
+    let f_dtoh: u64 = DynLib.dlsym(h, c"cuMemcpyDtoH_v2")
+    let f_mod: u64 = DynLib.dlsym(h, c"cuModuleLoadDataEx")
+    let f_fn: u64 = DynLib.dlsym(h, c"cuModuleGetFunction")
+    let f_launch: u64 = DynLib.dlsym(h, c"cuLaunchKernel")
+
+    let all_syms: bool = f_init != 0u64 && f_cnt != 0u64 && f_ctx != 0u64 && f_alloc != 0u64 && f_mod != 0u64 && f_launch != 0u64
+    let msg: str = if all_syms {
+        "libcuda.so.1 loaded (CUDA Driver API + PTX dispatch symbols resolved)"
+    } else {
+        "libcuda.so.1 loaded, but required CUDA Driver API symbols are incomplete"
+    }
+
+    CudaProbe {
+        driver_found: true,
+        ready: all_syms,
+        handle: h,
+        fn_cu_init: f_init,
+        fn_cu_device_get_count: f_cnt,
+        fn_cu_device_get: f_dev,
+        fn_cu_device_get_name: f_name,
+        fn_cu_device_total_mem: f_mem,
+        fn_cu_ctx_create: f_ctx,
+        fn_cu_mem_alloc: f_alloc,
+        fn_cu_memcpy_htod: f_htod,
+        fn_cu_memcpy_dtoh: f_dtoh,
+        fn_cu_module_load_data: f_mod,
+        fn_cu_module_get_function: f_fn,
+        fn_cu_launch_kernel: f_launch,
+        status_msg: move msg
+    }
+}
+
+pub fn close_probe(p: CudaProbe) needs { DynLib } {
+    if p.handle != 0u64 {
+        let _ = DynLib.dlclose(p.handle)
+    }
+}

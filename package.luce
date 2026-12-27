@@ -1,0 +1,20 @@
+Package {
+    name: "inluce"
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose"]
+    }
+    batches: [
+        Batch {
+            name: "inluce"
+            include: [
+                "src/gguf.luce",
+                "src/tokenizer.luce",
+                "src/gpu_cuda.luce",
+                "src/gpu_vulkan.luce",
+                "src/backend.luce",
+                "src/model.luce",
+                "src/main.luce"
+            ]
+        }
+    ]
+}
